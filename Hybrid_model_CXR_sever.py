@@ -5,8 +5,8 @@ Pipeline:
   0. DICOM/PNG preprocessing, WBF label fusion, 70/20/10 multilabel split.
   1. ResNet-BS bone suppression with low-frequency residual injection.
   2. DenseNet121 pretrained backbone, CXR checkpoint hook if supplied.
-  3. HybridGNet/CheXmask lung-heart ROI prior, ROI-guided attention, Global Context, ANSM.
-  4. 3-cell BiFPN with final ANSM refinement.
+  3. HybridGNet/CheXmask lung-heart ROI prior, ROI-guided attention, Global Context.
+  4. 3-cell BiFPN with DCN/MSPLC/FAHG refinement.
   5. Anchor-free decoupled detection head with QFL/IoU/DFL/centerness losses.
 
 This file intentionally imports no local project Python modules.
@@ -39,6 +39,74 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision.models import DenseNet121_Weights, densenet121
 from torchvision.ops import DeformConv2d, batched_nms
 from torchvision.ops import nms
+try:
+    from ans_module import ANS, GPA, register_ultralytics_custom_layers
+except ImportError:
+    class ANS(nn.Module):
+        """Adaptive Noise Suppression: lightweight SE-style channel attention."""
+
+        def __init__(self, reduction: int = 16):
+            super().__init__()
+            self.reduction = int(reduction)
+            self.pool = nn.AdaptiveAvgPool2d(1)
+            self.fc = None
+
+        def _build(self, channels: int, device: torch.device, dtype: torch.dtype) -> None:
+            hidden = max(channels // max(self.reduction, 1), 8)
+            self.fc = nn.Sequential(
+                nn.Conv2d(channels, hidden, 1),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(hidden, channels, 1),
+                nn.Sigmoid(),
+            ).to(device=device, dtype=dtype)
+
+        def forward(self, x: Tensor) -> Tensor:
+            if self.fc is None:
+                self._build(int(x.shape[1]), x.device, x.dtype)
+            return x * self.fc(self.pool(x))
+
+    class GPA(nn.Module):
+        """Global Perception Aggregation with bounded-token self-attention."""
+
+        def __init__(self, num_heads: int = 4, max_tokens: int = 1024):
+            super().__init__()
+            self.num_heads = int(num_heads)
+            self.max_tokens = int(max_tokens)
+            self.norm = None
+            self.attn = None
+            self.proj = None
+
+        def _build(self, channels: int, device: torch.device, dtype: torch.dtype) -> None:
+            heads = max(1, min(self.num_heads, channels))
+            while channels % heads != 0 and heads > 1:
+                heads -= 1
+            self.norm = nn.GroupNorm(1, channels).to(device=device, dtype=dtype)
+            self.attn = nn.MultiheadAttention(channels, heads, batch_first=True).to(device=device, dtype=dtype)
+            self.proj = nn.Conv2d(channels, channels, 1).to(device=device, dtype=dtype)
+
+        def forward(self, x: Tensor) -> Tensor:
+            if self.norm is None or self.attn is None or self.proj is None:
+                self._build(int(x.shape[1]), x.device, x.dtype)
+            b, c, h, w = x.shape
+            z = self.norm(x)
+            pooled_hw = None
+            if h * w > self.max_tokens:
+                side = max(1, int(self.max_tokens ** 0.5))
+                pooled_hw = (h, w)
+                z = F.adaptive_avg_pool2d(z, (side, side))
+            zh, zw = z.shape[-2:]
+            seq = z.flatten(2).transpose(1, 2)
+            attn_out, _ = self.attn(seq, seq, seq)
+            attn_out = attn_out.transpose(1, 2).reshape(b, c, zh, zw)
+            if pooled_hw is not None:
+                attn_out = F.interpolate(attn_out, size=pooled_hw, mode="bilinear", align_corners=False)
+            return x + self.proj(attn_out)
+
+    def register_ultralytics_custom_layers() -> None:
+        import ultralytics.nn.tasks as tasks
+
+        tasks.ANS = ANS
+        tasks.GPA = GPA
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_DATA_ROOT = PROJECT_ROOT / ("data_jpg" if (PROJECT_ROOT / "data_jpg").exists() else "data")
@@ -53,6 +121,23 @@ CLASS_NAMES = [
 RARE_CLASSES = {1, 5, 6, 12, 13}
 SMALL_CLASSES = {2, 8, 11, 12}
 DIFFUSE_CLASSES = {0, 3, 4, 5, 6, 7, 10, 11, 13}
+LABEL_MODE_IOU_BY_CLASS = {
+    "default": 0.50,
+    "small": 0.35,
+    "rare": 0.40,
+    "diffuse": 0.55,
+    0: 0.55,
+    3: 0.55,
+    7: 0.55,
+    10: 0.55,
+    2: 0.35,
+    8: 0.35,
+    11: 0.40,
+    12: 0.35,
+}
+EXPERT_SMALL_CLASSES = {1, 2, 8, 11, 12}
+EXPERT_REGIONAL_CLASSES = {4, 5, 6, 7, 10, 11, 13, 12}
+EXPERT_LARGE_CLASSES = {0, 3}
 DEFAULT_BONE_REPO = PROJECT_ROOT / "runs" / "pretrained_external" / "CXR-bone-suppression"
 ROOT_BONE_CKPT = PROJECT_ROOT / "trained_network_nonEqualised.tar"
 RUNS_BONE_CKPT = DEFAULT_BONE_REPO / "trained_network_nonEqualised.tar"
@@ -71,6 +156,7 @@ DEFAULT_RTDETRL_CKPT = DEFAULT_EXTERNAL_PRETRAIN_DIR / "rtdetr-l.pt"
 DEFAULT_DEFORMABLE_DETR_DIR = DEFAULT_EXTERNAL_PRETRAIN_DIR / "deformable-detr"
 DEFAULT_EXTERNAL_OUTPUT_DIR = PROJECT_ROOT / "runs" / "external_detectors"
 DEFAULT_YOLOV10L_FINETUNED = DEFAULT_EXTERNAL_OUTPUT_DIR / "yolov10l_vindr" / "weights" / "best.pt"
+DEFAULT_YOLOV10L_P2_FINETUNED = DEFAULT_EXTERNAL_OUTPUT_DIR / "yolov10l_p2_small_expert" / "weights" / "best.pt"
 DEFAULT_YOLO11L_FINETUNED = DEFAULT_EXTERNAL_OUTPUT_DIR / "yolo11l_vindr" / "weights" / "best.pt"
 DEFAULT_RTDETRL_FINETUNED = DEFAULT_EXTERNAL_OUTPUT_DIR / "rtdetr_l_vindr" / "weights" / "best.pt"
 DEFAULT_DEFORMABLE_DETR_FINETUNED = DEFAULT_EXTERNAL_OUTPUT_DIR / "deformable_detr_vindr" / "best"
@@ -78,6 +164,15 @@ DEFAULT_FASTER_RCNN_FINETUNED = DEFAULT_EXTERNAL_OUTPUT_DIR / "fasterrcnn_fpn_vi
 DEFAULT_ENSEMBLE_CALIBRATION = PROJECT_ROOT / "runs" / "Hybrid_model_CXR_ensemble" / "ensemble_eval" / "calibration_defaults.json"
 FREEZE_BACKBONE_EPOCHS = 3
 LOG_EVERY_N_EPOCHS = 5
+REGRESS_RANGES = [(0.0, 64.0), (64.0, 128.0), (128.0, float("inf"))]
+NMS_IOU_BY_CLASS = {cls: 0.35 for cls in SMALL_CLASSES}
+MAX_DET_BY_CLASS = {2: 8, 8: 10, 11: 8, 12: 5}
+DEFAULT_SCORE_THRESH_BY_CLASS = {0: 0.10, 7: 0.10, 8: 0.08, 11: 0.10, 13: 0.10}
+COPY_PASTE_PROB = 0.30
+COPY_PASTE_MAX_LESIONS = 3
+TRAIN_SCALE_CHOICES = (768, 896, 1024)
+MULTISCALE_TRAIN_PROB = 0.30
+SNAPSHOT_TOP_K = 3
 
 
 def seed_everything(seed: int) -> None:
@@ -180,6 +275,13 @@ def dicom_window(arr: np.ndarray, center: float = 40.0, width: float = 400.0) ->
     return ((np.clip(arr, lo, hi) - lo) / max(hi - lo, 1e-6)).astype(np.float32)
 
 
+def first_dicom_value(value, default: float) -> float:
+    try:
+        return float(np.asarray(value).reshape(-1)[0])
+    except Exception:
+        return float(default)
+
+
 def read_cxr(path: Path) -> np.ndarray:
     if path.suffix.lower() in {".jpg", ".jpeg", ".png"}:
         data = np.frombuffer(path.read_bytes(), dtype=np.uint8)
@@ -191,18 +293,23 @@ def read_cxr(path: Path) -> np.ndarray:
         import pydicom
     except ImportError as exc:
         raise ImportError("Install pydicom to read DICOM input, or use data_jpg.") from exc
-    ds = pydicom.dcmread(str(path))
+    ds = pydicom.dcmread(str(path), force=True)
+    if not any(hasattr(ds, key) for key in ("PixelData", "FloatPixelData", "DoubleFloatPixelData")):
+        raise ValueError(f"DICOM has no pixel data: {path}")
     try:
-        from pydicom.pixel_data_handlers.util import apply_voi_lut
-        arr = apply_voi_lut(ds.pixel_array, ds).astype(np.float32)
-    except Exception:
-        arr = ds.pixel_array.astype(np.float32)
-    arr = arr * float(getattr(ds, "RescaleSlope", 1.0)) + float(getattr(ds, "RescaleIntercept", 0.0))
+        from pydicom.pixel_data_handlers.util import apply_modality_lut
+        pixel = ds.pixel_array.astype(np.float32)
+        arr = apply_modality_lut(pixel, ds).astype(np.float32)
+    except Exception as exc:
+        try:
+            arr = ds.pixel_array.astype(np.float32)
+        except Exception as raw_exc:
+            raise ValueError(f"failed to decode DICOM pixel data: {path} ({raw_exc})") from exc
     if getattr(ds, "PhotometricInterpretation", "") == "MONOCHROME1":
         arr = arr.max() - arr
     if hasattr(ds, "WindowCenter") and hasattr(ds, "WindowWidth"):
-        center = float(np.asarray(ds.WindowCenter).reshape(-1)[0])
-        width = float(np.asarray(ds.WindowWidth).reshape(-1)[0])
+        center = first_dicom_value(ds.WindowCenter, 40.0)
+        width = max(first_dicom_value(ds.WindowWidth, 400.0), 1.0)
         return dicom_window(arr, center, width)
     lo, hi = np.percentile(arr, [0.5, 99.5])
     return ((np.clip(arr, lo, hi) - lo) / max(float(hi - lo), 1e-6)).astype(np.float32)
@@ -222,6 +329,13 @@ def letterbox(image: np.ndarray, size: int) -> Tuple[np.ndarray, Dict[str, float
     canvas = np.zeros((size, size), dtype=np.float32)
     canvas[top:top + nh, left:left + nw] = resized
     return canvas, {"scale": scale, "left": left, "top": top, "orig_w": w, "orig_h": h}
+
+
+def letterbox_meta_from_shape(h: int, w: int, size: int) -> Dict[str, float]:
+    scale = min(size / max(w, 1), size / max(h, 1))
+    nw, nh = max(int(round(w * scale)), 1), max(int(round(h * scale)), 1)
+    left, top = (size - nw) // 2, (size - nh) // 2
+    return {"scale": scale, "left": left, "top": top, "orig_w": w, "orig_h": h}
 
 
 def apply_letterbox_to_mask(mask: np.ndarray, meta: Dict[str, float], size: int) -> np.ndarray:
@@ -340,6 +454,19 @@ def stratified_split(df: pd.DataFrame, val_fraction: float, test_fraction: float
     remain = df[df.image_id.astype(str).isin(first["train"])]
     second = binary_stratified_split(remain, val_fraction / (1.0 - test_fraction), seed + 1)
     return {"train": second["train"], "val": second["holdout"], "test": first["holdout"]}
+
+
+def label_fusion_iou(cls: int, default: float) -> float:
+    cls = int(cls)
+    if cls in LABEL_MODE_IOU_BY_CLASS:
+        return float(LABEL_MODE_IOU_BY_CLASS[cls])
+    if cls in SMALL_CLASSES:
+        return float(LABEL_MODE_IOU_BY_CLASS.get("small", default))
+    if cls in RARE_CLASSES:
+        return float(LABEL_MODE_IOU_BY_CLASS.get("rare", default))
+    if cls in DIFFUSE_CLASSES:
+        return float(LABEL_MODE_IOU_BY_CLASS.get("diffuse", default))
+    return float(LABEL_MODE_IOU_BY_CLASS.get("default", default))
 
 
 def fuse_one_class_wbf(rows: pd.DataFrame, iou_thr: float) -> List[Dict]:
@@ -484,7 +611,8 @@ def weighted_boxes_fusion_annotations(df: pd.DataFrame, iou_thr: float = 0.5) ->
             })
             continue
         for _, class_rows in abnormal.groupby("class_id", sort=False):
-            output.extend(fuse_one_class_wbf(class_rows, iou_thr))
+            cls = int(class_rows.class_id.iloc[0])
+            output.extend(fuse_one_class_wbf(class_rows, label_fusion_iou(cls, iou_thr)))
     columns = extra_columns + ["class_name", "class_id", "rad_id", "x_min", "y_min", "x_max", "y_max", "support"]
     return pd.DataFrame(output, columns=columns)
 
@@ -513,7 +641,8 @@ def bdc_weighted_boxes_fusion_annotations(df: pd.DataFrame, iou_thr: float = 0.5
             })
             continue
         for _, class_rows in abnormal.groupby("class_id", sort=False):
-            output.extend(fuse_one_class_bdc_wbf(class_rows, iou_thr, reliability))
+            cls = int(class_rows.class_id.iloc[0])
+            output.extend(fuse_one_class_bdc_wbf(class_rows, label_fusion_iou(cls, iou_thr), reliability))
     columns = extra_columns + ["class_name", "class_id", "rad_id", "x_min", "y_min", "x_max", "y_max", "support", "bdc_weight"]
     return pd.DataFrame(output, columns=columns)
 
@@ -545,6 +674,50 @@ def repeated_label_annotations(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(output).reindex(columns=columns)
 
 
+def hybrid_label_annotations(df: pd.DataFrame, wbf_iou: float) -> pd.DataFrame:
+    """Common/diffuse classes use BDC-WBF; small/rare classes keep each rater box."""
+    small_rare = SMALL_CLASSES | RARE_CLASSES
+    abnormal_all = df[df.class_id != NO_FINDING_CLASS_ID].dropna(subset=["x_min", "y_min", "x_max", "y_max"])
+    common_mask = ~abnormal_all.class_id.isin(small_rare)
+    no_finding_rows_raw = df[df.class_id == NO_FINDING_CLASS_ID]
+    df_common = pd.concat([no_finding_rows_raw, abnormal_all[common_mask]], ignore_index=True)
+    df_small = abnormal_all[~common_mask]
+
+    fused_common = bdc_weighted_boxes_fusion_annotations(df_common, wbf_iou)
+    fused_common_abnormal = fused_common[fused_common.class_id != NO_FINDING_CLASS_ID].copy()
+    if "bdc_weight" in fused_common_abnormal.columns:
+        fused_common_abnormal = fused_common_abnormal.drop(columns=["bdc_weight"])
+
+    repeated_input = pd.concat([no_finding_rows_raw, df_small], ignore_index=True)
+    repeated_small = repeated_label_annotations(repeated_input)
+    repeated_small_abnormal = repeated_small[repeated_small.class_id != NO_FINDING_CLASS_ID].copy()
+
+    combined_abnormal = pd.concat([fused_common_abnormal, repeated_small_abnormal], ignore_index=True)
+
+    images_with_findings = set(combined_abnormal.image_id.astype(str).unique())
+    no_finding_output = []
+    extra_columns = [c for c in df.columns if c not in {"class_name", "class_id", "rad_id", "x_min", "y_min", "x_max", "y_max", "support"}]
+    for image_id, group in df.groupby("image_id", sort=False):
+        if str(image_id) in images_with_findings:
+            continue
+        first = group.iloc[0]
+        no_finding_output.append({
+            **{col: first[col] for col in extra_columns},
+            "image_id": image_id,
+            "class_name": "No finding",
+            "class_id": NO_FINDING_CLASS_ID,
+            "rad_id": "hybrid",
+            "x_min": np.nan,
+            "y_min": np.nan,
+            "x_max": np.nan,
+            "y_max": np.nan,
+            "support": 0,
+        })
+    result = pd.concat([combined_abnormal, pd.DataFrame(no_finding_output)], ignore_index=True)
+    base_columns = [c for c in df.columns if c not in {"support"}]
+    return result.reindex(columns=base_columns + ["support"])
+
+
 def build_training_annotations(df: pd.DataFrame, mode: str, wbf_iou: float) -> pd.DataFrame:
     if mode == "wbf":
         return weighted_boxes_fusion_annotations(df, wbf_iou)
@@ -552,6 +725,8 @@ def build_training_annotations(df: pd.DataFrame, mode: str, wbf_iou: float) -> p
         return bdc_weighted_boxes_fusion_annotations(df, wbf_iou)
     if mode == "repeated":
         return repeated_label_annotations(df)
+    if mode == "hybrid":
+        return hybrid_label_annotations(df, wbf_iou)
     raise ValueError(f"unknown label mode: {mode}")
 
 
@@ -642,24 +817,6 @@ def box_cxcywh(boxes: Tensor, eps: float = 1e-7) -> Tuple[Tensor, Tensor, Tensor
     return cx, cy, w, h
 
 
-def eiou_aligned_loss(pred: Tensor, target: Tensor, eps: float = 1e-7) -> Tensor:
-    if pred.numel() == 0:
-        return pred.sum() * 0.0
-    iou = box_iou_torch(pred, target).diag().clamp(0.0, 1.0)
-    pcx, pcy, pw, ph = box_cxcywh(pred, eps)
-    tcx, tcy, tw, th = box_cxcywh(target, eps)
-    c_lt = torch.minimum(pred[:, :2], target[:, :2])
-    c_rb = torch.maximum(pred[:, 2:], target[:, 2:])
-    c_wh = (c_rb - c_lt).clamp_min(eps)
-    c2 = c_wh.pow(2).sum(-1).clamp_min(eps)
-    center_penalty = ((pcx - tcx).pow(2) + (pcy - tcy).pow(2)) / c2
-    width_penalty = (pw - tw).pow(2) / c_wh[:, 0].pow(2).clamp_min(eps)
-    height_penalty = (ph - th).pow(2) / c_wh[:, 1].pow(2).clamp_min(eps)
-    eiou = iou - center_penalty - width_penalty - height_penalty
-    loss = (1.0 - eiou).clamp(0.0, 4.0).mean()
-    return torch.nan_to_num(loss, nan=0.0, posinf=4.0, neginf=0.0)
-
-
 def nwd_loss_aligned(
     pred: Tensor,
     target: Tensor,
@@ -681,15 +838,7 @@ def nwd_loss_aligned(
     return torch.nan_to_num(loss, nan=0.0, posinf=4.0, neginf=0.0)
 
 
-def pixel_smooth_l1_box_loss(pred: Tensor, target: Tensor, image_size: int, beta_px: float = 4.0) -> Tensor:
-    if pred.numel() == 0:
-        return pred.sum() * 0.0
-    size = float(max(int(image_size), 1))
-    loss = F.smooth_l1_loss(pred * size, target * size, beta=float(beta_px), reduction="mean") / size
-    return torch.nan_to_num(loss, nan=0.0, posinf=4.0, neginf=0.0)
-
-
-def no_finding_lse_loss(cls: Tensor, cent: Tensor, targets: List[Dict[str, Tensor]], args) -> Tensor:
+def no_finding_max_loss(cls: Tensor, cent: Tensor, targets: List[Dict[str, Tensor]], args) -> Tensor:
     no_finding_indices = [
         index for index, target in enumerate(targets)
         if len(target["labels"]) == 0
@@ -699,20 +848,8 @@ def no_finding_lse_loss(cls: Tensor, cent: Tensor, targets: List[Dict[str, Tenso
     scores = cls[no_finding_indices].sigmoid() * cent[no_finding_indices].sigmoid().unsqueeze(-1)
     if scores.numel() == 0:
         return cls.sum() * 0.0
-    if args.nf_loss_type == "max":
-        excess = (scores.amax(dim=(1, 2)) - float(args.nf_tau)).clamp_min(0.0)
-        return torch.nan_to_num(excess.pow(2).mean(), nan=0.0, posinf=4.0, neginf=0.0)
-    temp = max(float(args.nf_temperature), 1e-6)
-    losses = []
-    for score_map in scores:
-        z = ((score_map.reshape(-1) - float(args.nf_tau)) / temp).float()
-        if args.nf_lse_normalize:
-            value = temp * (torch.logsumexp(z, dim=0) - math.log(max(int(z.numel()), 1)))
-            losses.append(value.clamp_min(0.0))
-        else:
-            zero = z.new_zeros(1)
-            losses.append(temp * torch.logsumexp(torch.cat([zero, z]), dim=0))
-    return torch.nan_to_num(torch.stack(losses).mean(), nan=0.0, posinf=4.0, neginf=0.0)
+    excess = (scores.amax(dim=(1, 2)) - float(args.nf_tau)).clamp_min(0.0)
+    return torch.nan_to_num(excess.pow(2).mean(), nan=0.0, posinf=4.0, neginf=0.0)
 
 
 def infer_lung_heart_mask(image: np.ndarray, size: int) -> np.ndarray:
@@ -889,12 +1026,20 @@ class VinDrHybridDataset(Dataset):
     ):
         self.data_root = data_root
         self.ids = list(split_ids)
+        self._id_to_index = {str(img_id): i for i, img_id in enumerate(self.ids)}
         self.image_size = image_size
         self.train = train
         self.use_clahe = use_clahe
         self.chexmask_records = chexmask_records or {}
         self.mosaic_prob = mosaic_prob if train else 0.0
         self.groups = {str(image_id): group for image_id, group in annotations.groupby("image_id")}
+        self.small_lesion_ids = []
+        if train:
+            for image_id in self.ids:
+                group = self.groups.get(str(image_id), pd.DataFrame())
+                labels = set(group.class_id.dropna().astype(int).tolist()) if len(group) else set()
+                if labels & SMALL_CLASSES:
+                    self.small_lesion_ids.append(str(image_id))
         self.albu = None
         if train and use_albumentations:
             try:
@@ -927,6 +1072,8 @@ class VinDrHybridDataset(Dataset):
             mask = apply_letterbox_to_mask(decode_chexmask_record(self.chexmask_records[image_id]), meta, self.image_size)
         elif anatomy_mask_path.exists():
             mask = np.load(anatomy_mask_path).astype(np.float32)
+            if mask.shape[:2] != (self.image_size, self.image_size):
+                mask = cv2.resize(mask, (self.image_size, self.image_size), interpolation=cv2.INTER_NEAREST)
         elif mask_path.exists():
             mask = read_cxr(mask_path)
             if mask.shape[:2] == (self.image_size, self.image_size):
@@ -967,6 +1114,62 @@ class VinDrHybridDataset(Dataset):
         labels = np.concatenate(out_labels, axis=0).astype(np.int64) if out_labels else np.zeros((0,), np.int64)
         return image_id, image_canvas, mask_canvas, boxes, labels
 
+    def apply_small_copy_paste(self, image: np.ndarray, mask: np.ndarray, boxes: np.ndarray, labels: np.ndarray):
+        if not self.train or not self.small_lesion_ids or random.random() >= COPY_PASTE_PROB:
+            return image, mask, boxes, labels
+        anatomy = to_anatomy_mask(mask)
+        lung = ((anatomy[..., 0] > 0.5) | (anatomy[..., 1] > 0.5))
+        heart = anatomy[..., 2] > 0.5
+        valid_area = lung & (~heart)
+        ys, xs = np.where(valid_area)
+        if len(xs) == 0:
+            return image, mask, boxes, labels
+        pasted_boxes, pasted_labels = [], []
+        for _ in range(random.randint(1, COPY_PASTE_MAX_LESIONS)):
+            donor_id = random.choice(self.small_lesion_ids)
+            donor_index = self._id_to_index.get(donor_id)
+            if donor_index is None:
+                continue
+            try:
+                _, donor_image, _, donor_boxes, donor_labels = self.load_base_sample(donor_index)
+            except Exception:
+                continue
+            small_idx = [i for i, label in enumerate(donor_labels.tolist()) if int(label) in SMALL_CLASSES]
+            if not small_idx:
+                continue
+            pick = random.choice(small_idx)
+            box = donor_boxes[pick]
+            x1, y1, x2, y2 = (box * float(self.image_size)).astype(int)
+            x1, y1 = max(x1, 0), max(y1, 0)
+            x2, y2 = min(x2, self.image_size), min(y2, self.image_size)
+            if x2 <= x1 + 2 or y2 <= y1 + 2:
+                continue
+            patch = donor_image[y1:y2, x1:x2]
+            ph, pw = patch.shape[:2]
+            center_idx = random.randrange(len(xs))
+            cx, cy = int(xs[center_idx]), int(ys[center_idx])
+            nx1 = int(np.clip(cx - pw // 2, 0, self.image_size - pw))
+            ny1 = int(np.clip(cy - ph // 2, 0, self.image_size - ph))
+            nx2, ny2 = nx1 + pw, ny1 + ph
+            if valid_area[ny1:ny2, nx1:nx2].mean() < 0.80:
+                continue
+            alpha = np.ones((ph, pw), dtype=np.float32)
+            feather = max(5, min(10, ph // 4, pw // 4))
+            if feather > 1 and ph > 2 * feather and pw > 2 * feather:
+                edge = np.zeros_like(alpha)
+                edge[feather:-feather, feather:-feather] = 1.0
+                alpha = cv2.GaussianBlur(edge, (0, 0), feather / 2.0)
+                alpha = alpha / max(float(alpha.max()), 1e-6)
+            image[ny1:ny2, nx1:nx2] = (
+                image[ny1:ny2, nx1:nx2] * (1.0 - alpha) + patch * alpha
+            ).astype(np.float32)
+            pasted_boxes.append(np.asarray([nx1, ny1, nx2, ny2], dtype=np.float32) / float(self.image_size))
+            pasted_labels.append(int(donor_labels[pick]))
+        if pasted_boxes:
+            boxes = np.concatenate([boxes, np.stack(pasted_boxes).astype(np.float32)], axis=0)
+            labels = np.concatenate([labels, np.asarray(pasted_labels, dtype=np.int64)], axis=0)
+        return image, mask, boxes, labels
+
     def __getitem__(self, index: int):
         if self.mosaic_prob > 0.0 and random.random() < self.mosaic_prob and len(self.ids) >= 4:
             image_id, image, mask, boxes, labels = self.load_mosaic_sample(index)
@@ -993,6 +1196,7 @@ class VinDrHybridDataset(Dataset):
         if self.train:
             gamma = random.uniform(0.9, 1.1)
             image = np.clip(image ** gamma, 0.0, 1.0)
+            image, mask, boxes, labels = self.apply_small_copy_paste(image, mask, boxes, labels)
         tensor = torch.from_numpy(image).float().unsqueeze(0)
         mask_tensor = mask_to_tensor(mask)
         target = {
@@ -1213,34 +1417,12 @@ class LungHeartSegmentationNet(nn.Module):
         return F.interpolate(mask, size=x.shape[-2:], mode="nearest").clamp(0.0, 1.0)
 
 
-class ANSM(nn.Module):
-    def __init__(self, channels: int, reduction: int = 16):
-        super().__init__()
-        mid = max(channels // reduction, 8)
-        self.channel = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(channels, mid, 1),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(mid, channels, 1),
-        )
-        self.spatial = nn.Sequential(
-            nn.Conv2d(channels, channels, 3, padding=1, groups=channels),
-            nn.BatchNorm2d(channels),
-        )
-
-    def forward(self, x: Tensor) -> Tensor:
-        channel_gate = torch.sigmoid(self.channel(x))
-        spatial_gate = torch.sigmoid(self.spatial(x * channel_gate))
-        self.last_gate = spatial_gate.detach()
-        return x * spatial_gate
-
-
 class FAHG(nn.Module):
     """Frequency-Adaptive Hybrid Gate.
 
     Lightweight FFT-domain gate: compare low-frequency reconstruction with the
     residual high-frequency component, then learn a channel gate from both.
-    This complements spatial modules such as ANSM/ROI attention.
+    This complements spatial modules such as ROI attention.
     """
 
     def __init__(self, channels: int, reduction: int = 16, low_ratio: float = 0.25):
@@ -1484,14 +1666,10 @@ class BiFPNCell(nn.Module):
         self.p4_out_conv = SeparableConvBlock(channels)
         self.p5_out_conv = SeparableConvBlock(channels)
         self.p3_dcn = DeformableRefine(channels) if final_attention else nn.Identity()
-        self.p3_final = ANSM(channels) if final_attention else nn.Identity()
-        self.p4_final = ANSM(channels) if final_attention else nn.Identity()
-        self.p5_final = ANSM(channels) if final_attention else nn.Identity()
         self.p3_msplc = MSPLC(channels) if use_msplc and final_attention else nn.Identity()
         self.p4_msplc = MSPLC(channels) if use_msplc and final_attention else nn.Identity()
         self.p5_msplc = MSPLC(channels) if use_msplc and final_attention else nn.Identity()
         self.p3_fahg = FAHG(channels) if use_fahg and final_attention else nn.Identity()
-        self.p4_fahg = FAHG(channels) if use_fahg and final_attention else nn.Identity()
         self.p5_fahg = FAHG(channels) if use_fahg and final_attention else nn.Identity()
 
     def forward(self, p3: Tensor, p4: Tensor, p5: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
@@ -1509,9 +1687,9 @@ class BiFPNCell(nn.Module):
         p4_out = self.p4_out_conv(self.p4_out_fuse([p4, p4_td, p3_down]))
         p4_down = F.max_pool2d(p4_out, 2)
         p5_out = self.p5_out_conv(self.p5_out_fuse([p5, p4_down]))
-        p3_out = self.p3_fahg(self.p3_msplc(self.p3_final(self.p3_dcn(p3_out))))
-        p4_out = self.p4_fahg(self.p4_msplc(self.p4_final(p4_out)))
-        p5_out = self.p5_fahg(self.p5_msplc(self.p5_final(p5_out)))
+        p3_out = self.p3_fahg(self.p3_msplc(self.p3_dcn(p3_out)))
+        p4_out = self.p4_msplc(p4_out)
+        p5_out = self.p5_fahg(self.p5_msplc(p5_out))
         return p3_out, p4_out, p5_out
 
 
@@ -1525,11 +1703,7 @@ class FeatureEnhancer(nn.Module):
         self.roi3 = ROIAttention()
         self.roi4 = ROIAttention()
         self.gc5 = GlobalContext(channels)
-        self.ansm3 = ANSM(channels)
-        self.ansm4 = ANSM(channels)
-        self.ansm5 = ANSM(channels)
         self.fahg3 = FAHG(channels) if use_fahg else nn.Identity()
-        self.fahg4 = FAHG(channels) if use_fahg else nn.Identity()
         self.fahg5 = FAHG(channels) if use_fahg else nn.Identity()
         self.msplc3 = MSPLC(channels) if use_msplc else nn.Identity()
         self.msplc4 = MSPLC(channels) if use_msplc else nn.Identity()
@@ -1543,10 +1717,10 @@ class FeatureEnhancer(nn.Module):
     def forward(self, feats: Tuple[Tensor, Tensor, Tensor, Tensor], mask: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
         p2, p3, p4, p5 = feats
         p3 = self.sff3(p2, self.lateral3(p3))
-        p3 = self.msplc3(self.fahg3(self.ansm3(self.roi3(p3, mask))))
-        p4 = self.msplc4(self.fahg4(self.ansm4(self.roi4(self.lateral4(p4), mask))))
+        p3 = self.msplc3(self.fahg3(self.roi3(p3, mask)))
+        p4 = self.msplc4(self.roi4(self.lateral4(p4), mask))
         p5_proj = self.lateral5(p5)
-        p5 = self.msplc5(self.fahg5(self.ansm5(self.gc5(p5_proj))))
+        p5 = self.msplc5(self.fahg5(self.gc5(p5_proj)))
         for cell in self.bifpn:
             p3, p4, p5 = cell(p3, p4, p5)
         return p3, p4, p5
@@ -1639,7 +1813,7 @@ class HybridCXRDetector(nn.Module):
         )
         self.enhancer = FeatureEnhancer(args.hidden_dim, use_fahg=args.use_fahg, use_msplc=args.use_msplc)
         self.head = AnchorFreeHead(args.hidden_dim, NUM_CLASSES, args.reg_max, args.use_label_gcn, getattr(args, "label_cooccurrence_adj", None))
-        self.aux_cls = ImageLevelAuxHead(args.hidden_dim, NUM_CLASSES, args.aux_cls_dropout) if args.use_aux_cls else None
+        self.aux_cls = ImageLevelAuxHead(args.hidden_dim, NUM_CLASSES + 1, args.aux_cls_dropout) if args.use_aux_cls else None
 
     def load_optional_pretrains(self, args, device: torch.device) -> None:
         if not self.input_preprocessed:
@@ -1651,8 +1825,6 @@ class HybridCXRDetector(nn.Module):
             masks = self.segmenter(images, masks)
         features = self.enhancer(self.backbone(images), masks)
         outputs = self.head(features)
-        if outputs:
-            outputs[0]["shared_feature"] = features[0]
         if self.aux_cls is not None and outputs:
             outputs[0]["image_cls"] = self.aux_cls(features)
         return outputs
@@ -1751,6 +1923,12 @@ def compute_label_cooccurrence_adj(df: pd.DataFrame, train_ids: Sequence[str], s
     return adj.astype(np.float32).tolist()
 
 
+def compute_rare_eval_exclude_classes(raw_df: pd.DataFrame, min_images: int) -> set:
+    abnormal = raw_df[raw_df.class_id != NO_FINDING_CLASS_ID].dropna(subset=["x_min", "y_min", "x_max", "y_max"])
+    counts = abnormal.groupby("class_id")["image_id"].nunique()
+    return {int(c) for c, n in counts.items() if n < min_images}
+
+
 def make_locations(size: int, strides: Sequence[int], device: torch.device) -> List[Tensor]:
     locations = []
     for stride in strides:
@@ -1800,6 +1978,10 @@ def assign_targets(
         torch.full((len(loc),), float(stride), device=device)
         for loc, stride in zip(locations, strides)
     ])
+    flat_levels = torch.cat([
+        torch.full((len(loc),), int(level), dtype=torch.long, device=device)
+        for level, loc in enumerate(locations)
+    ])
     center_radius = 2.5
     iou_weight = 3.0
     batch_indices, pos_indices, labels, boxes, distances = [], [], [], [], []
@@ -1825,6 +2007,15 @@ def assign_targets(
             if not candidate.any():
                 candidate[(flat_locations - center).pow(2).sum(1).argmin()] = True
             candidate_idx = torch.where(candidate)[0]
+            if len(candidate_idx):
+                candidate_ltrb = ltrb_all[candidate_idx]
+                candidate_max_regress = candidate_ltrb.max(dim=1).values
+                candidate_levels = flat_levels[candidate_idx].clamp_max(len(REGRESS_RANGES) - 1)
+                lower = torch.tensor([REGRESS_RANGES[int(level.item())][0] for level in candidate_levels], device=device, dtype=candidate_max_regress.dtype)
+                upper = torch.tensor([REGRESS_RANGES[int(level.item())][1] for level in candidate_levels], device=device, dtype=candidate_max_regress.dtype)
+                range_keep = (candidate_max_regress >= lower) & (candidate_max_regress < upper)
+                if range_keep.any():
+                    candidate_idx = candidate_idx[range_keep]
             candidate_boxes = pred_boxes[b, candidate_idx]
             ious = box_iou_torch(candidate_boxes, norm_box[None]).squeeze(1).clamp(0.0, 1.0)
             cls_prob = pred_logits[b, candidate_idx, int(label)].sigmoid().clamp(1e-6, 1.0)
@@ -1837,7 +2028,8 @@ def assign_targets(
             t = ious.clamp(1e-6, 1.0 - 1e-6).float()
             pairwise_cls_cost = -(t * torch.log(p) + (1.0 - t) * torch.log1p(-p))
             cost = pairwise_cls_cost + iou_weight * (1.0 - ious) + center_prior_cost
-            top_k = min(10, len(candidate_idx))
+            top_k_limit = 15 if int(label.item()) in (SMALL_CLASSES | RARE_CLASSES) else 10
+            top_k = min(top_k_limit, len(candidate_idx))
             dynamic_k = max(int(ious.topk(top_k).values.sum().item()), 1)
             selected_local = cost.topk(min(dynamic_k, len(cost)), largest=False).indices
             for local_index in selected_local.tolist():
@@ -1970,7 +2162,7 @@ class HybridLoss(nn.Module):
         self.stats = stats
         self.register_buffer("wise_iou_mean", torch.tensor(1.0, device=stats.class_weight.device))
 
-    def forward(self, outputs: List[Dict[str, Tensor]], targets: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
+    def forward(self, outputs: List[Dict[str, Tensor]], targets: List[Dict[str, Tensor]], epoch: int = -1) -> Dict[str, Tensor]:
         cls, dist, cent, boxes = flatten_outputs(outputs, self.args.reg_max, self.args.image_size, self.args.strides)
         cls = cls.float()
         dist = dist.float()
@@ -1979,6 +2171,10 @@ class HybridLoss(nn.Module):
         b_idx, p_idx, labels, target_boxes, target_dist = assign_targets(
             targets, cls.detach(), boxes.detach(), self.args.image_size, self.args.strides, cls.device,
         )
+        if epoch >= 0 and epoch % LOG_EVERY_N_EPOCHS == 0:
+            for class_id in sorted(SMALL_CLASSES | RARE_CLASSES):
+                count = int((labels == class_id).sum().item()) if len(labels) else 0
+                safe_print(f"  [PosCount] class={class_id}: {count}")
         cls_target = torch.zeros_like(cls, dtype=torch.float32)
         cent_target = torch.zeros_like(cent, dtype=torch.float32)
         if len(p_idx):
@@ -1989,7 +2185,6 @@ class HybridLoss(nn.Module):
             cent_target[b_idx, p_idx] = quality
             gamma = self.stats.gamma[labels]
             wiou_loss = wise_iou_v3_loss(pred_boxes, target_boxes, gamma, self.wise_iou_mean)
-            eiou_loss = eiou_aligned_loss(pred_boxes, target_boxes)
             nwd_loss = nwd_loss_aligned(
                 pred_boxes,
                 target_boxes,
@@ -1997,33 +2192,40 @@ class HybridLoss(nn.Module):
                 constant=self.args.nwd_constant,
                 small_boost=self.args.nwd_small_boost,
             )
-            box_l1_loss = pixel_smooth_l1_box_loss(
-                pred_boxes,
-                target_boxes,
-                image_size=self.args.image_size,
-                beta_px=self.args.box_l1_beta_px,
-            )
             iou_loss = (
                 wiou_loss
-                + self.args.lambda_eiou * eiou_loss
                 + self.args.lambda_nwd * nwd_loss
-                + self.args.lambda_box_l1 * box_l1_loss
             )
             pos_dist = dist[b_idx, p_idx]
             dfl = distribution_focal_loss(pos_dist, target_dist, self.args.strides, p_idx, self.args.reg_max, self.stats.kappa, labels, self.args.image_size)
             cent_bce = F.binary_cross_entropy_with_logits(cent[b_idx, p_idx], cent_target[b_idx, p_idx], reduction="none")
             cent_focal = (cent[b_idx, p_idx].sigmoid() - cent_target[b_idx, p_idx]).abs().pow(2.0)
             cent_loss = (cent_bce * cent_focal * self.stats.class_weight[labels]).mean()
+            with torch.no_grad():
+                pos_mask = torch.zeros(cls.shape[0], cls.shape[1], dtype=torch.bool, device=cls.device)
+                pos_mask[b_idx, p_idx] = True
+                neg_candidate_scores = cls.sigmoid().amax(dim=-1)
+                neg_candidate_scores = neg_candidate_scores.masked_fill(pos_mask, -1.0)
+                num_neg = min(int(len(p_idx) * self.args.neg_cent_ratio), neg_candidate_scores.numel())
+                if num_neg > 0:
+                    flat_scores = neg_candidate_scores.reshape(-1)
+                    neg_flat_idx = flat_scores.topk(num_neg).indices
+                    neg_b_idx = torch.div(neg_flat_idx, cls.shape[1], rounding_mode="floor")
+                    neg_p_idx = neg_flat_idx % cls.shape[1]
+            if num_neg > 0:
+                cent_neg_target = torch.zeros(num_neg, device=cls.device)
+                cent_neg_loss = F.binary_cross_entropy_with_logits(cent[neg_b_idx, neg_p_idx], cent_neg_target)
+            else:
+                cent_neg_loss = cent.sum() * 0.0
         else:
             wiou_loss = boxes.sum() * 0.0
-            eiou_loss = boxes.sum() * 0.0
             nwd_loss = boxes.sum() * 0.0
-            box_l1_loss = boxes.sum() * 0.0
             iou_loss = boxes.sum() * 0.0
             dfl = dist.sum() * 0.0
             cent_loss = F.binary_cross_entropy_with_logits(cent, cent_target)
+            cent_neg_loss = cent.sum() * 0.0
         cls_loss = quality_focal_loss(cls, cls_target, self.stats.class_weight)
-        nf_loss = no_finding_lse_loss(cls, cent, targets, self.args) if self.args.lambda_nf > 0 else cls.sum() * 0.0
+        nf_loss = no_finding_max_loss(cls, cent, targets, self.args) if self.args.lambda_nf > 0 else cls.sum() * 0.0
         total = (
             self.args.lambda_cls * cls_loss
             + self.args.lambda_box * iou_loss
@@ -2031,16 +2233,23 @@ class HybridLoss(nn.Module):
             + self.args.lambda_cent * cent_loss
             + self.args.lambda_nf * nf_loss
         )
+        total = total + self.args.lambda_cent_neg * cent_neg_loss
         image_logits = outputs[0].get("image_cls") if outputs else None
         if image_logits is not None and self.args.lambda_aux_cls > 0:
             image_target = torch.zeros_like(image_logits, dtype=torch.float32)
             for batch_index, target in enumerate(targets):
                 labels_in_image = target["labels"].to(image_logits.device).long()
-                labels_in_image = labels_in_image[(labels_in_image >= 0) & (labels_in_image < NUM_CLASSES)]
+                labels_in_image = labels_in_image[(labels_in_image >= 0) & (labels_in_image <= NO_FINDING_CLASS_ID)]
                 if len(labels_in_image):
                     image_target[batch_index, labels_in_image.unique()] = 1.0
+                else:
+                    image_target[batch_index, NO_FINDING_CLASS_ID] = 1.0
             aux_bce = F.binary_cross_entropy_with_logits(image_logits.float(), image_target, reduction="none")
-            aux_loss = (aux_bce * self.stats.class_weight.view(1, -1)).mean()
+            aux_weights = torch.cat([
+                self.stats.class_weight,
+                self.stats.class_weight.new_tensor([1.0]),
+            ]).view(1, -1)
+            aux_loss = (aux_bce * aux_weights).mean()
             total = total + self.args.lambda_aux_cls * aux_loss
         else:
             aux_loss = cls.sum() * 0.0
@@ -2050,20 +2259,13 @@ class HybridLoss(nn.Module):
             "loss_cls": cls_loss.detach(),
             "loss_box": iou_loss.detach(),
             "loss_wiou": wiou_loss.detach(),
-            "loss_eiou": eiou_loss.detach(),
             "loss_nwd": nwd_loss.detach(),
-            "loss_box_l1": box_l1_loss.detach(),
             "loss_nf": nf_loss.detach(),
             "loss_box_total": iou_loss.detach(),
             "loss_dfl": dfl.detach(),
             "loss_cent": cent_loss.detach(),
+            "loss_cent_neg": cent_neg_loss.detach(),
             "loss_aux_cls": aux_loss.detach(),
-            "_grad_terms": {
-                "cls": cls_loss,
-                "box": iou_loss,
-                "nf": nf_loss,
-                "aux": aux_loss,
-            },
         }
 
 
@@ -2146,10 +2348,9 @@ class LossTracker:
             ("loss_cls", "loss_cls"),
             ("loss_box", "loss_box"),
             ("loss_wiou", "loss_wiou"),
-            ("loss_eiou", "loss_eiou"),
             ("loss_nwd", "loss_nwd"),
-            ("loss_box_l1", "loss_box_l1"),
             ("loss_nf", "loss_nf"),
+            ("loss_cent_neg", "loss_cent_neg"),
             ("loss_aux_cls", "loss_aux"),
         ]
         safe_print(f"[LossTracker] epoch={epoch} mean(last50) vs mean(prev50)")
@@ -2173,9 +2374,7 @@ class LossTracker:
 def log_block_gates(model: nn.Module, epoch: int) -> None:
     safe_print(f"[BlockGates] epoch={epoch}")
     for name, module in model.named_modules():
-        if isinstance(module, ANSM) and hasattr(module, "last_gate"):
-            safe_print(f"  ANSM {name}: gate_mean={float(module.last_gate.float().mean().cpu()):.6f}")
-        elif isinstance(module, FAHG) and hasattr(module, "last_lambda"):
+        if isinstance(module, FAHG) and hasattr(module, "last_lambda"):
             value = module.last_lambda.detach().float().cpu()
             safe_print(f"  FAHG {name}: lambda={float(value.reshape(-1)[0]):.6f}")
         elif isinstance(module, BiFPNCell) and hasattr(module, "last_fusion_weights"):
@@ -2186,35 +2385,44 @@ def log_block_gates(model: nn.Module, epoch: int) -> None:
             safe_print(f"  BiFPNCell {name}: fusion_weights={summary}")
 
 
-def check_gradient_conflict(model: nn.Module, loss_terms: Dict[str, Tensor], shared_feature: Optional[Tensor]) -> None:
-    if shared_feature is None or not torch.is_tensor(shared_feature) or not shared_feature.requires_grad:
-        safe_print("[GradientConflict] shared_feature unavailable")
-        return
-    grads = {}
-    for name, loss in loss_terms.items():
-        if loss is None or not torch.is_tensor(loss) or not loss.requires_grad:
-            continue
-        grad = torch.autograd.grad(loss, shared_feature, retain_graph=True, allow_unused=True)[0]
-        if grad is not None:
-            grads[name] = grad.detach().flatten().float()
-    conflicts = []
-    names = sorted(grads)
-    for i, left in enumerate(names):
-        for right in names[i + 1:]:
-            cos = F.cosine_similarity(grads[left], grads[right], dim=0, eps=1e-8)
-            value = float(cos.cpu())
-            if value < -0.1:
-                conflicts.append((left, right, value))
-    if conflicts:
-        safe_print("[GradientConflict] cosine < -0.1:", ", ".join(f"{a}/{b}={v:.4f}" for a, b, v in conflicts))
-    else:
-        safe_print("[GradientConflict] no pair below -0.1")
+def apply_batch_multiscale(
+    images: Tensor,
+    masks: Tensor,
+    targets: List[Dict[str, Tensor]],
+    args,
+    device: torch.device,
+) -> Tuple[Tensor, Tensor, List[Dict[str, Tensor]], int]:
+    base_size = int(args.image_size)
+    if device.type != "cuda" or getattr(args, "smoke", False):
+        return images, masks, targets, base_size
+    if random.random() >= MULTISCALE_TRAIN_PROB:
+        return images, masks, targets, base_size
+    candidates = [size for size in TRAIN_SCALE_CHOICES if size % max(args.strides) == 0]
+    if not candidates:
+        return images, masks, targets, base_size
+    size = int(random.choice(candidates))
+    if size == base_size:
+        return images, masks, targets, size
+    if size >= 1024 and images.shape[0] > 3:
+        # 1024^2 is the only scale likely to OOM on 16-24GB cards with this
+        # backbone, so process only the first few samples for that batch.
+        images = images[:3]
+        masks = masks[:3]
+        targets = targets[:3]
+    images = F.interpolate(images, size=(size, size), mode="bilinear", align_corners=False)
+    masks = F.interpolate(masks, size=(size, size), mode="nearest")
+    return images, masks, targets, size
 
 
 @torch.no_grad()
 def decode_predictions(outputs: List[Dict[str, Tensor]], args, conf: float) -> List[Dict[str, np.ndarray]]:
     cls, _, cent, boxes = flatten_outputs(outputs, args.reg_max, args.image_size, args.strides)
+    image_logits = outputs[0].get("image_cls") if outputs else None
     scores_per_class = cls.sigmoid() * cent.sigmoid().unsqueeze(-1)
+    if image_logits is not None and getattr(args, "use_image_gate", True):
+        image_prob = image_logits[:, :NUM_CLASSES].sigmoid().clamp(1e-4, 1.0)
+        gate = image_prob.pow(float(args.image_gate_power)).unsqueeze(1)
+        scores_per_class = scores_per_class * gate
     results = []
     for b in range(cls.shape[0]):
         scores_flat = scores_per_class[b].reshape(-1)
@@ -2230,7 +2438,18 @@ def decode_predictions(outputs: List[Dict[str, Tensor]], args, conf: float) -> L
             scores = scores[topk]
             labels = labels[topk]
         if len(scores) and not args.soft_nms:
-            kept = batched_nms(bboxes, scores, labels, args.nms_iou)[: args.max_det]
+            kept_by_class = []
+            for c in labels.unique():
+                idx = torch.where(labels == c)[0]
+                cls_kept = nms(bboxes[idx], scores[idx], class_nms_iou(args, int(c.item())))
+                limit = MAX_DET_BY_CLASS.get(int(c.item()), len(cls_kept))
+                if len(cls_kept) > limit:
+                    order = scores[idx][cls_kept].argsort(descending=True)[:limit]
+                    cls_kept = cls_kept[order]
+                kept_by_class.append(idx[cls_kept])
+            kept = torch.cat(kept_by_class) if kept_by_class else torch.empty(0, dtype=torch.long, device=bboxes.device)
+            if len(kept):
+                kept = kept[scores[kept].argsort(descending=True)[: args.max_det]]
             out_boxes = bboxes[kept].detach().cpu().numpy().astype(np.float32)
             out_scores = scores[kept].detach().cpu().numpy().astype(np.float32)
             out_labels = labels[kept].detach().cpu().numpy().astype(np.int64)
@@ -2250,9 +2469,13 @@ def decode_predictions(outputs: List[Dict[str, Tensor]], args, conf: float) -> L
         for c in labels.unique():
             idx = labels == c
             if args.soft_nms:
-                kept = soft_nms(bboxes[idx], scores[idx], args.nms_iou, args.score_thresh, args.soft_nms_sigma, args.max_det)
+                kept = soft_nms(bboxes[idx], scores[idx], class_nms_iou(args, int(c.item())), args.score_thresh, args.soft_nms_sigma, args.max_det)
             else:
-                kept = nms(bboxes[idx], scores[idx], args.nms_iou)[: args.max_det]
+                kept = nms(bboxes[idx], scores[idx], class_nms_iou(args, int(c.item())))[: args.max_det]
+            limit = MAX_DET_BY_CLASS.get(int(c.item()), len(kept))
+            if len(kept) > limit:
+                order = scores[idx][kept].argsort(descending=True)[:limit]
+                kept = kept[order]
             final_boxes.append(bboxes[idx][kept])
             final_scores.append(scores[idx][kept])
             final_labels.append(labels[idx][kept])
@@ -2310,6 +2533,10 @@ def classwise_value(value, cls: int, default: float) -> float:
     if isinstance(value, dict):
         return float(value.get(str(cls), value.get(cls, default)))
     return float(value)
+
+
+def class_nms_iou(args, cls: int) -> float:
+    return float(NMS_IOU_BY_CLASS.get(int(cls), args.nms_iou))
 
 
 def fuse_prediction_boxes(boxes: np.ndarray, scores: np.ndarray, labels: np.ndarray, iou_thr, max_det: int) -> Dict[str, np.ndarray]:
@@ -2413,7 +2640,7 @@ def f1_at_iou_for_class(predictions: Dict, ground_truth: Dict, cls: int, iou_thr
 
 
 def tune_validation_calibration(predictions: Dict, ground_truth: Dict, args) -> Dict:
-    threshold_grid = [0.005, 0.008, 0.01, 0.015, 0.02, 0.03, 0.05, 0.08, 0.10]
+    threshold_grid = [0.005, 0.008, 0.01, 0.015, 0.02, 0.03, 0.05, 0.08, 0.10, 0.15, 0.20, 0.25]
     temperature_grid = [0.75, 1.0, 1.25, 1.5, 2.0]
     thresholds, temperatures, wbf_iou = {}, {}, {}
     for cls in range(NUM_CLASSES):
@@ -2426,7 +2653,7 @@ def tune_validation_calibration(predictions: Dict, ground_truth: Dict, args) -> 
                     best = (score, thr, temp)
         thresholds[str(cls)] = float(best[1])
         temperatures[str(cls)] = float(best[2])
-        wbf_iou[str(cls)] = 0.48 if cls in SMALL_CLASSES else (0.58 if cls in DIFFUSE_CLASSES else 0.53)
+        wbf_iou[str(cls)] = float(NMS_IOU_BY_CLASS.get(cls, classwise_value(getattr(args, "tta_wbf_iou", {}), cls, 0.55)))
     calibrated = filter_predictions_by_calibration(predictions, thresholds, temperatures)
     map50, _ = evaluate_ap_at_iou(calibrated, ground_truth, 0.50)
     map40, _ = evaluate_ap_at_iou(calibrated, ground_truth, 0.40)
@@ -2535,6 +2762,11 @@ def evaluate_ap_at_iou(predictions: Dict, ground_truth: Dict, iou_thr: float) ->
     return float(np.mean(valid)) if valid else 0.0, per_class
 
 
+def mean_ap_excluding(per_class: Dict[str, Dict], exclude: set) -> float:
+    valid = [v["ap"] for k, v in per_class.items() if int(k) not in exclude and not math.isnan(v["ap"])]
+    return float(np.mean(valid)) if valid else 0.0
+
+
 @torch.no_grad()
 def evaluate(model: nn.Module, loader: DataLoader, args, device: torch.device, max_steps: int = 0) -> Dict:
     model.eval()
@@ -2559,9 +2791,14 @@ def evaluate(model: nn.Module, loader: DataLoader, args, device: torch.device, m
                 "labels": target["labels"].numpy().astype(np.int64),
             }
     map40, per_class40 = evaluate_ap_at_iou(predictions, ground_truth, 0.40)
+    rare_exclude = set(getattr(args, "rare_eval_exclude_classes", set()))
+    map40_no_rare = mean_ap_excluding(per_class40, rare_exclude)
     map50, per_class50 = evaluate_ap_at_iou(predictions, ground_truth, 0.50)
+    map50_no_rare = mean_ap_excluding(per_class50, rare_exclude)
     coco_thresholds = [x / 100.0 for x in range(50, 100, 5)]
-    coco_maps = [evaluate_ap_at_iou(predictions, ground_truth, thr)[0] for thr in coco_thresholds]
+    coco_results = [evaluate_ap_at_iou(predictions, ground_truth, thr) for thr in coco_thresholds]
+    coco_maps = [m for m, _ in coco_results]
+    coco_maps_no_rare = [mean_ap_excluding(pc, rare_exclude) for _, pc in coco_results]
     per_class = {}
     for cls in range(NUM_CLASSES):
         key = str(cls)
@@ -2590,6 +2827,10 @@ def evaluate(model: nn.Module, loader: DataLoader, args, device: torch.device, m
         "mAP40": map40,
         "mAP50": map50,
         "mAP50_95": float(np.mean(coco_maps)) if coco_maps else 0.0,
+        "mAP40_no_rare": map40_no_rare,
+        "mAP50_no_rare": map50_no_rare,
+        "mAP50_95_no_rare": float(np.mean(coco_maps_no_rare)) if coco_maps_no_rare else 0.0,
+        "excluded_classes": sorted(rare_exclude),
         "small_mAP50": float(np.mean(list(small_ap50.values()))) if small_ap50 else 0.0,
         "small_class_AP50": small_ap50,
         "pred_count": pred_count,
@@ -2674,9 +2915,14 @@ def ensemble_evaluate(model_paths: Sequence[Path], loader: DataLoader, args, dev
                 "labels": target["labels"].numpy().astype(np.int64),
             }
     map40, per_class40 = evaluate_ap_at_iou(predictions, ground_truth, 0.40)
+    rare_exclude = set(getattr(args, "rare_eval_exclude_classes", set()))
+    map40_no_rare = mean_ap_excluding(per_class40, rare_exclude)
     map50, per_class50 = evaluate_ap_at_iou(predictions, ground_truth, 0.50)
+    map50_no_rare = mean_ap_excluding(per_class50, rare_exclude)
     coco_thresholds = [x / 100.0 for x in range(50, 100, 5)]
-    coco_maps = [evaluate_ap_at_iou(predictions, ground_truth, thr)[0] for thr in coco_thresholds]
+    coco_results = [evaluate_ap_at_iou(predictions, ground_truth, thr) for thr in coco_thresholds]
+    coco_maps = [m for m, _ in coco_results]
+    coco_maps_no_rare = [mean_ap_excluding(pc, rare_exclude) for _, pc in coco_results]
     per_class = {}
     for cls in range(NUM_CLASSES):
         key = str(cls)
@@ -2699,6 +2945,10 @@ def ensemble_evaluate(model_paths: Sequence[Path], loader: DataLoader, args, dev
         "mAP40": map40,
         "mAP50": map50,
         "mAP50_95": float(np.mean(coco_maps)) if coco_maps else 0.0,
+        "mAP40_no_rare": map40_no_rare,
+        "mAP50_no_rare": map50_no_rare,
+        "mAP50_95_no_rare": float(np.mean(coco_maps_no_rare)) if coco_maps_no_rare else 0.0,
+        "excluded_classes": sorted(rare_exclude),
         "small_mAP50": float(np.mean(list(small_ap50.values()))) if small_ap50 else 0.0,
         "small_class_AP50": small_ap50,
         "pred_count": pred_count,
@@ -2837,10 +3087,10 @@ def calibrate_predictions(preds: List[Dict[str, np.ndarray]], model_name: str, c
 
 
 @torch.no_grad()
-def predict_ultralytics_batch(model, targets: List[Dict], args, device: torch.device) -> List[Dict[str, np.ndarray]]:
-    image_paths = [str(find_image(args.data_root, target["image_id"])) for target in targets]
+def predict_ultralytics_batch(model, targets: List[Dict], args, device: torch.device, raw_images: Optional[List[np.ndarray]] = None) -> List[Dict[str, np.ndarray]]:
+    source = raw_images if raw_images is not None else [str(find_image(args.data_root, target["image_id"])) for target in targets]
     results = model.predict(
-        source=image_paths,
+        source=source,
         imgsz=args.image_size,
         conf=args.external_score_thresh,
         iou=args.nms_iou,
@@ -2861,6 +3111,104 @@ def predict_ultralytics_batch(model, targets: List[Dict], args, device: torch.de
         labels = result.boxes.cls.detach().cpu().numpy().astype(np.int64)
         keep = (labels >= 0) & (labels < NUM_CLASSES) & (scores >= args.external_score_thresh)
         preds.append({"boxes": np.clip(boxes[keep], 0.0, 1.0), "scores": scores[keep], "labels": labels[keep]})
+    return preds
+
+
+def resolve_raw_data_root(args) -> Path:
+    root = Path(getattr(args, "raw_data_root", PROJECT_ROOT / "data"))
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    if root.exists():
+        return root
+    manifest = read_json(Path(args.data_root) / "prepare_manifest.json", {})
+    manifest_source = manifest.get("source")
+    if manifest_source:
+        source_root = Path(manifest_source)
+        if not source_root.is_absolute():
+            source_root = PROJECT_ROOT / source_root
+        if source_root.exists():
+            print(f"[SAHI] using raw source from prepare_manifest.json: {source_root}")
+            return source_root
+    print(f"[SAHI] WARNING: raw data root not found: {root}; falling back to prepared data_root={args.data_root}")
+    return args.data_root
+
+
+def load_ultralytics_image(path: Path) -> np.ndarray:
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is not None:
+        return image
+    gray = read_cxr(path)
+    image8 = (np.clip(gray, 0.0, 1.0) * 255).astype(np.uint8)
+    return cv2.cvtColor(image8, cv2.COLOR_GRAY2BGR)
+
+
+def slice_starts(length: int, slice_size: int, overlap: float) -> List[int]:
+    if length <= slice_size:
+        return [0]
+    step = max(1, int(round(slice_size * (1.0 - overlap))))
+    starts = list(range(0, max(length - slice_size + 1, 1), step))
+    last = max(length - slice_size, 0)
+    if starts[-1] != last:
+        starts.append(last)
+    return starts
+
+
+@torch.no_grad()
+def predict_sahi_batch(model, targets: List[Dict], args, device: torch.device, slice_size: int, overlap: float) -> List[Dict[str, np.ndarray]]:
+    raw_root = resolve_raw_data_root(args)
+    slice_size = max(int(slice_size), 128)
+    overlap = float(np.clip(overlap, 0.0, 0.8))
+    preds = []
+    for target in targets:
+        image_path = find_image(raw_root, target["image_id"])
+        image = load_ultralytics_image(image_path)
+        h, w = image.shape[:2]
+        meta = letterbox_meta_from_shape(h, w, args.image_size)
+        crop_size = min(slice_size, max(h, w))
+        y_starts = slice_starts(h, min(crop_size, h), overlap)
+        x_starts = slice_starts(w, min(crop_size, w), overlap)
+        crops, offsets = [], []
+        for y0 in y_starts:
+            for x0 in x_starts:
+                y1 = min(y0 + crop_size, h)
+                x1 = min(x0 + crop_size, w)
+                crops.append(image[y0:y1, x0:x1])
+                offsets.append((x0, y0))
+        results = model.predict(
+            source=crops,
+            imgsz=args.image_size,
+            conf=args.external_score_thresh,
+            iou=args.nms_iou,
+            max_det=args.max_det,
+            device=0 if device.type == "cuda" else "cpu",
+            verbose=False,
+        )
+        boxes_all, scores_all, labels_all = [], [], []
+        for result, (x0, y0) in zip(results, offsets):
+            if result.boxes is None or len(result.boxes) == 0:
+                continue
+            boxes = result.boxes.xyxy.detach().cpu().numpy().astype(np.float32)
+            boxes[:, [0, 2]] += float(x0)
+            boxes[:, [1, 3]] += float(y0)
+            scores = result.boxes.conf.detach().cpu().numpy().astype(np.float32)
+            labels = result.boxes.cls.detach().cpu().numpy().astype(np.int64)
+            keep = (labels >= 0) & (labels < NUM_CLASSES) & (scores >= args.external_score_thresh)
+            if np.any(keep):
+                letterboxed, valid = transform_boxes(boxes[keep], meta, args.image_size)
+                if np.any(valid):
+                    boxes_all.append(letterboxed)
+                    scores_all.append(scores[keep][valid])
+                    labels_all.append(labels[keep][valid])
+        if not scores_all:
+            preds.append({"boxes": np.zeros((0, 4), np.float32), "scores": np.zeros(0, np.float32), "labels": np.zeros(0, np.int64)})
+            continue
+        preds.append(fuse_prediction_boxes(
+            np.concatenate(boxes_all, axis=0),
+            np.concatenate(scores_all, axis=0),
+            np.concatenate(labels_all, axis=0),
+            args.sahi_fuse_iou,
+            args.max_det,
+        ))
     return preds
 
 
@@ -2976,8 +3324,13 @@ def mixed_ensemble_evaluate(
             }
 
     map40, per_class40 = evaluate_ap_at_iou(predictions, ground_truth, 0.40)
+    rare_exclude = set(getattr(args, "rare_eval_exclude_classes", set()))
+    map40_no_rare = mean_ap_excluding(per_class40, rare_exclude)
     map50, per_class50 = evaluate_ap_at_iou(predictions, ground_truth, 0.50)
-    coco_maps = [evaluate_ap_at_iou(predictions, ground_truth, x / 100.0)[0] for x in range(50, 100, 5)]
+    map50_no_rare = mean_ap_excluding(per_class50, rare_exclude)
+    coco_results = [evaluate_ap_at_iou(predictions, ground_truth, x / 100.0) for x in range(50, 100, 5)]
+    coco_maps = [m for m, _ in coco_results]
+    coco_maps_no_rare = [mean_ap_excluding(pc, rare_exclude) for _, pc in coco_results]
     per_class = {
         str(cls): {
             "class_name": CLASS_NAMES[cls],
@@ -3000,6 +3353,10 @@ def mixed_ensemble_evaluate(
         "mAP40": map40,
         "mAP50": map50,
         "mAP50_95": float(np.mean(coco_maps)) if coco_maps else 0.0,
+        "mAP40_no_rare": map40_no_rare,
+        "mAP50_no_rare": map50_no_rare,
+        "mAP50_95_no_rare": float(np.mean(coco_maps_no_rare)) if coco_maps_no_rare else 0.0,
+        "excluded_classes": sorted(rare_exclude),
         "small_mAP50": float(np.mean(list(small_ap50.values()))) if small_ap50 else 0.0,
         "small_class_AP50": small_ap50,
         "pred_count": pred_count,
@@ -3036,6 +3393,12 @@ def run_ensemble_eval(args) -> None:
     raw_df = pd.read_csv(args.data_root / "train.csv")
     manifest = read_json(args.data_root / "prepare_manifest.json", {})
     df = raw_df.copy() if manifest else build_training_annotations(raw_df, args.label_mode, args.wbf_iou)
+    rare_eval_df = raw_df
+    if manifest.get("source") and Path(manifest["source"], "train.csv").exists():
+        rare_eval_df = pd.read_csv(Path(manifest["source"]) / "train.csv")
+    args.rare_eval_exclude_classes = compute_rare_eval_exclude_classes(rare_eval_df, args.rare_eval_min_images)
+    print(f"[RareEval] excluding classes from secondary mAP: {sorted(args.rare_eval_exclude_classes)} "
+          f"(threshold={args.rare_eval_min_images} images)")
     splits_path = args.data_root / "splits.json"
     if not splits_path.exists():
         raise FileNotFoundError(f"missing prepared split file: {splits_path}. Run --stage prepare first.")
@@ -3058,13 +3421,312 @@ def run_ensemble_eval(args) -> None:
     else:
         val_metrics = ensemble_evaluate(args.ensemble_checkpoints, val_loader, args, device, args.map_steps)
     print(f"[Ensemble] val  mAP40={val_metrics['mAP40']:.4f} mAP50={val_metrics['mAP50']:.4f} small_mAP50={val_metrics.get('small_mAP50', 0.0):.4f} mAP50_95={val_metrics['mAP50_95']:.4f}")
+    print(f"[Ensemble] no_rare val  mAP40={val_metrics['mAP40_no_rare']:.4f} mAP50={val_metrics['mAP50_no_rare']:.4f} mAP50_95={val_metrics['mAP50_95_no_rare']:.4f} (excluded={val_metrics['excluded_classes']})")
     write_json(args.output_dir / "ensemble_val_metrics.json", val_metrics)
     if any(external_paths):
         test_metrics = mixed_ensemble_evaluate(args.ensemble_checkpoints, test_loader, args, device, args.map_steps)
     else:
         test_metrics = ensemble_evaluate(args.ensemble_checkpoints, test_loader, args, device, args.map_steps)
     print(f"[Ensemble] test mAP40={test_metrics['mAP40']:.4f} mAP50={test_metrics['mAP50']:.4f} small_mAP50={test_metrics.get('small_mAP50', 0.0):.4f} mAP50_95={test_metrics['mAP50_95']:.4f}")
+    print(f"[Ensemble] no_rare test mAP40={test_metrics['mAP40_no_rare']:.4f} mAP50={test_metrics['mAP50_no_rare']:.4f} mAP50_95={test_metrics['mAP50_95_no_rare']:.4f} (excluded={test_metrics['excluded_classes']})")
     write_json(args.output_dir / "ensemble_test_metrics.json", test_metrics)
+
+
+def evaluate_predictions_dict(predictions: Dict, ground_truth: Dict, args) -> Dict:
+    pred_count = sum(int(len(pred["scores"])) for pred in predictions.values())
+    score_sum = sum(float(pred["scores"].sum()) for pred in predictions.values() if len(pred["scores"]))
+    score_max = max([float(pred["scores"].max()) for pred in predictions.values() if len(pred["scores"])] + [0.0])
+    map40, per_class40 = evaluate_ap_at_iou(predictions, ground_truth, 0.40)
+    rare_exclude = set(getattr(args, "rare_eval_exclude_classes", set()))
+    map40_no_rare = mean_ap_excluding(per_class40, rare_exclude)
+    map50, per_class50 = evaluate_ap_at_iou(predictions, ground_truth, 0.50)
+    map50_no_rare = mean_ap_excluding(per_class50, rare_exclude)
+    coco_results = [evaluate_ap_at_iou(predictions, ground_truth, x / 100.0) for x in range(50, 100, 5)]
+    coco_maps = [m for m, _ in coco_results]
+    coco_maps_no_rare = [mean_ap_excluding(pc, rare_exclude) for _, pc in coco_results]
+    per_class = {
+        str(cls): {
+            "class_name": CLASS_NAMES[cls],
+            "ap40": per_class40[str(cls)]["ap"],
+            "ap50": per_class50[str(cls)]["ap"],
+            "gt": per_class50[str(cls)]["gt"],
+            "pred": per_class50[str(cls)]["pred"],
+        }
+        for cls in range(NUM_CLASSES)
+    }
+    small_ap50 = {
+        str(cls): per_class[str(cls)]["ap50"]
+        for cls in sorted(SMALL_CLASSES)
+        if not math.isnan(per_class[str(cls)]["ap50"])
+    }
+    return {
+        "mAP40": map40,
+        "mAP50": map50,
+        "mAP50_95": float(np.mean(coco_maps)) if coco_maps else 0.0,
+        "mAP40_no_rare": map40_no_rare,
+        "mAP50_no_rare": map50_no_rare,
+        "mAP50_95_no_rare": float(np.mean(coco_maps_no_rare)) if coco_maps_no_rare else 0.0,
+        "excluded_classes": sorted(rare_exclude),
+        "small_mAP50": float(np.mean(list(small_ap50.values()))) if small_ap50 else 0.0,
+        "small_class_AP50": small_ap50,
+        "pred_count": pred_count,
+        "avg_preds_per_image": pred_count / max(len(ground_truth), 1),
+        "avg_score": score_sum / max(pred_count, 1),
+        "max_score": score_max,
+        "per_class": per_class,
+    }
+
+
+def expert_checkpoint_paths(args) -> Dict[str, Path]:
+    base = Path(getattr(args, "external_output_dir", DEFAULT_EXTERNAL_OUTPUT_DIR))
+    yolo = base / "yolov10l_vindr" / "weights" / "best.pt"
+    p2 = base / "yolov10l_p2_small_expert" / "weights" / "best.pt"
+    rtdetr = base / "rtdetr_l_vindr" / "weights" / "best.pt"
+    small_candidates = (p2, yolo, DEFAULT_YOLOV10L_P2_FINETUNED, DEFAULT_YOLOV10L_FINETUNED)
+    small = next((path for path in small_candidates if path.exists()), p2)
+    regional = rtdetr if rtdetr.exists() else DEFAULT_RTDETRL_FINETUNED
+    large = yolo if yolo.exists() else DEFAULT_YOLOV10L_FINETUNED
+    return {
+        "small_yolov10": small,
+        "regional_rtdetr": regional,
+        "large_yolo": large,
+    }
+
+
+def load_expert_models(args):
+    from ultralytics import YOLO, RTDETR
+    register_ultralytics_custom_layers()
+    paths = expert_checkpoint_paths(args)
+    missing = {name: path for name, path in paths.items() if not path.exists()}
+    if missing:
+        raise FileNotFoundError(f"missing expert checkpoints: {missing}")
+    return {
+        "small_yolov10": YOLO(str(paths["small_yolov10"])),
+        "regional_rtdetr": RTDETR(str(paths["regional_rtdetr"])),
+        "large_yolo": YOLO(str(paths["large_yolo"])),
+    }, paths
+
+
+def write_ensemble_predictions_csv(path: Path, predictions: Dict[str, Dict[str, np.ndarray]]) -> None:
+    rows = []
+    for image_id, pred in predictions.items():
+        for box, score, label in zip(pred["boxes"], pred["scores"], pred["labels"]):
+            rows.append({
+                "image_id": image_id,
+                "class_id": int(label),
+                "class_name": CLASS_NAMES[int(label)],
+                "score": float(score),
+                "x_min": float(box[0]),
+                "y_min": float(box[1]),
+                "x_max": float(box[2]),
+                "y_max": float(box[3]),
+            })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+
+@torch.no_grad()
+def run_ensemble_experts(args) -> None:
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    device = resolve_device(args.device, args.require_cuda)
+    if (args.data_root / "masks").exists():
+        args.input_preprocessed = True
+    raw_df = pd.read_csv(args.data_root / "train.csv")
+    manifest = read_json(args.data_root / "prepare_manifest.json", {})
+    rare_eval_df = raw_df
+    if manifest.get("source") and Path(manifest["source"], "train.csv").exists():
+        rare_eval_df = pd.read_csv(Path(manifest["source"]) / "train.csv")
+    args.rare_eval_exclude_classes = compute_rare_eval_exclude_classes(rare_eval_df, args.rare_eval_min_images)
+    print(f"[RareEval] excluding classes from secondary mAP: {sorted(args.rare_eval_exclude_classes)} "
+          f"(threshold={args.rare_eval_min_images} images)")
+    splits = read_json(args.data_root / "splits.json", {})
+    if not splits:
+        raise FileNotFoundError(f"missing prepared split file: {args.data_root / 'splits.json'}")
+    val_ds = VinDrHybridDataset(args.data_root, splits["val"], raw_df, args.image_size, train=False, use_clahe=args.use_clahe)
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=args.pin_memory and torch.cuda.is_available(),
+        collate_fn=collate_fn,
+    )
+    class_map = read_json(PROJECT_ROOT / "expert_class_map.json", {})
+    class_to_experts: Dict[int, List[str]] = defaultdict(list)
+    for expert_name, classes in class_map.items():
+        for cls in classes:
+            class_to_experts[int(cls)].append(expert_name)
+    models, paths = load_expert_models(args)
+    print(f"[ExpertEnsemble] checkpoints={ {name: str(path) for name, path in paths.items()} }")
+    if args.use_sahi:
+        print(f"[SAHI] enabled for small_yolov10 only: raw_root={resolve_raw_data_root(args)} "
+              f"slice={args.sahi_slice_size} overlap={args.sahi_overlap} fuse_iou={args.sahi_fuse_iou}")
+
+    expert_predictions = {name: {} for name in models}
+    ground_truth = {}
+    val_targets_by_id: Dict[str, Dict[str, Tensor]] = {}
+    # Pass 1: predict each expert once and cache raw predictions. Pass 2 below
+    # reuses these cached predictions for AP-weighted class-wise fusion.
+    for step, (images, masks, targets) in enumerate(val_loader):
+        if args.map_steps and step >= args.map_steps:
+            break
+        raw_images = [load_ultralytics_image(find_image(args.data_root, target["image_id"])) for target in targets]
+        batch_preds = {}
+        for expert_name, model in models.items():
+            if args.use_sahi and expert_name == "small_yolov10":
+                batch_preds[expert_name] = predict_sahi_batch(
+                    model, targets, args, device, args.sahi_slice_size, args.sahi_overlap
+                )
+            else:
+                batch_preds[expert_name] = predict_ultralytics_batch(model, targets, args, device, raw_images)
+        for idx, target in enumerate(targets):
+            image_id = target["image_id"]
+            val_targets_by_id[image_id] = target
+            ground_truth[image_id] = {
+                "boxes": target["boxes"].numpy().astype(np.float32),
+                "labels": target["labels"].numpy().astype(np.int64),
+            }
+            for name in models:
+                expert_predictions[name][image_id] = batch_preds[name][idx]
+
+    expert_ap = {}
+    for name, preds in expert_predictions.items():
+        _, per_class50 = evaluate_ap_at_iou(preds, ground_truth, 0.50)
+        expert_ap[name] = {
+            str(cls): {
+                "class_name": CLASS_NAMES[cls],
+                "ap50": per_class50[str(cls)]["ap"],
+                "gt": per_class50[str(cls)]["gt"],
+                "pred": per_class50[str(cls)]["pred"],
+            }
+            for cls in range(NUM_CLASSES)
+        }
+    selected_experts_by_class: Dict[int, List[str]] = {}
+    for cls in range(NUM_CLASSES):
+        candidates = class_to_experts.get(cls, list(models.keys()))
+        scored = []
+        for expert_name in candidates:
+            value = float(expert_ap[expert_name][str(cls)]["ap50"])
+            if not math.isnan(value):
+                scored.append((expert_name, value))
+        if not scored:
+            selected_experts_by_class[cls] = ["large_yolo"] if "large_yolo" in models else list(models.keys())[:1]
+            continue
+        best_name, best_ap = max(scored, key=lambda item: item[1])
+        keep_floor = max(best_ap * float(args.expert_ap_keep_ratio), best_ap - float(args.expert_ap_keep_delta))
+        selected = [name for name, value in scored if value >= keep_floor and value >= float(args.expert_ap_min)]
+        selected_experts_by_class[cls] = selected or [best_name]
+    safe_print("[ExpertRouting] selected experts by class:")
+    for cls in range(NUM_CLASSES):
+        safe_print(f"  class={cls:02d} {CLASS_NAMES[cls]} -> {selected_experts_by_class[cls]}")
+    ensemble_predictions = {}
+    for image_id in val_targets_by_id:
+        fused_boxes, fused_scores, fused_labels = [], [], []
+        for cls in range(NUM_CLASSES):
+            boxes_list, scores_list, labels_list = [], [], []
+            selected_experts = selected_experts_by_class.get(cls, [])
+            for expert_name in selected_experts:
+                pred = expert_predictions[expert_name][image_id]
+                keep = pred["labels"] == cls
+                if np.any(keep):
+                    weight = expert_ap[expert_name][str(cls)]["ap50"]
+                    if math.isnan(weight):
+                        weight = 1.0
+                    weight = 1.0 if len(selected_experts) == 1 else max(float(weight), 0.05)
+                    boxes_list.append(pred["boxes"][keep])
+                    scores_list.append(pred["scores"][keep] * weight)
+                    labels_list.append(pred["labels"][keep])
+            if not scores_list:
+                continue
+            fused = fuse_prediction_boxes(
+                np.concatenate(boxes_list, axis=0),
+                np.concatenate(scores_list, axis=0),
+                np.concatenate(labels_list, axis=0),
+                args.tta_wbf_iou,
+                args.max_det,
+            )
+            fused_boxes.append(fused["boxes"])
+            fused_scores.append(fused["scores"])
+            fused_labels.append(fused["labels"])
+        if fused_scores:
+            boxes = np.concatenate(fused_boxes, axis=0)
+            scores = np.concatenate(fused_scores, axis=0)
+            labels = np.concatenate(fused_labels, axis=0)
+            order = np.argsort(scores)[::-1][: args.max_det]
+            ensemble_predictions[image_id] = {"boxes": boxes[order], "scores": scores[order], "labels": labels[order]}
+        else:
+            ensemble_predictions[image_id] = {"boxes": np.zeros((0, 4), np.float32), "scores": np.zeros(0, np.float32), "labels": np.zeros(0, np.int64)}
+    safe_print("\n[ExpertHealthCheck] so sánh AP50 từng expert với AP50 tốt nhất trong 3 expert, "
+               "trên đúng tập class nó được giao:")
+    for expert_name, assigned_classes in class_map.items():
+        weak_classes = []
+        for cls in assigned_classes:
+            cls = int(cls)
+            this_ap = expert_ap[expert_name][str(cls)]["ap50"]
+            other_scores = [
+                expert_ap[other][str(cls)]["ap50"]
+                for other in expert_ap
+                if other != expert_name and not math.isnan(expert_ap[other][str(cls)]["ap50"])
+            ]
+            if math.isnan(this_ap) or not other_scores:
+                continue
+            best_other = max(other_scores)
+            if this_ap < best_other * 0.7:
+                weak_classes.append((cls, CLASS_NAMES[cls], this_ap, best_other))
+        if weak_classes:
+            safe_print(f"  [CẢNH BÁO] {expert_name} yếu hơn hẳn trên chính class nó phụ trách:")
+            for cls, name, this_ap, best_other in weak_classes:
+                safe_print(f"    class={cls} ({name}): {expert_name}={this_ap:.4f} "
+                           f"vs tốt nhất còn lại={best_other:.4f}")
+            safe_print(f"    -> cân nhắc bỏ {expert_name} khỏi các class trên trong expert_class_map.json, "
+                       f"dùng expert mạnh hơn thay thế")
+    metrics = evaluate_predictions_dict(ensemble_predictions, ground_truth, args)
+    raw_metrics = metrics
+    raw_predictions = ensemble_predictions
+    calibration = None
+    if getattr(args, "auto_calibrate", False):
+        calibration = tune_validation_calibration(raw_predictions, ground_truth, args)
+        calibrated_predictions = filter_predictions_by_calibration(
+            raw_predictions,
+            calibration["thresholds"],
+            calibration["temperatures"],
+        )
+        calibrated_metrics = evaluate_predictions_dict(calibrated_predictions, ground_truth, args)
+        calibrated_metrics["calibrated_mAP50"] = calibration["mAP50"]
+        calibrated_metrics["calibrated_mAP50_95"] = calibration["mAP50_95"]
+        if calibrated_metrics["mAP50"] >= raw_metrics["mAP50"]:
+            safe_print(f"[ExpertCalibrate] using tuned thresholds: raw_mAP50={raw_metrics['mAP50']:.4f} "
+                       f"calibrated_mAP50={calibrated_metrics['mAP50']:.4f}")
+            ensemble_predictions = calibrated_predictions
+            metrics = calibrated_metrics
+            args.per_class_thresholds = calibration["thresholds"]
+            args.per_class_temperatures = calibration["temperatures"]
+            args.tta_wbf_iou = calibration["wbf_iou"]
+        else:
+            safe_print(f"[ExpertCalibrate] rejected tuned thresholds: raw_mAP50={raw_metrics['mAP50']:.4f} "
+                       f"calibrated_mAP50={calibrated_metrics['mAP50']:.4f}")
+    write_json(args.output_dir / "expert_per_class_ap.json", expert_ap)
+    write_json(args.output_dir / "expert_selected_by_class.json", {
+        str(cls): selected_experts_by_class[cls] for cls in range(NUM_CLASSES)
+    })
+    if calibration is not None:
+        write_json(args.output_dir / "expert_calibration.json", calibration)
+        write_json(args.output_dir / "ensemble_val_metrics_raw.json", raw_metrics)
+    write_json(args.output_dir / "ensemble_val_metrics.json", metrics)
+    write_ensemble_predictions_csv(args.output_dir / "ensemble_predictions.csv", ensemble_predictions)
+    print("class_id class_name small_yolov10_AP50 regional_rtdetr_AP50 large_yolo_AP50 ensemble_AP50")
+    for cls in range(NUM_CLASSES):
+        print(
+            f"{cls:2d} {CLASS_NAMES[cls]:22s} "
+            f"{expert_ap['small_yolov10'][str(cls)]['ap50']:.4f} "
+            f"{expert_ap['regional_rtdetr'][str(cls)]['ap50']:.4f} "
+            f"{expert_ap['large_yolo'][str(cls)]['ap50']:.4f} "
+            f"{metrics['per_class'][str(cls)]['ap50']:.4f}"
+        )
+    print(f"[ExpertEnsemble] val mAP40={metrics['mAP40']:.4f} mAP50={metrics['mAP50']:.4f} "
+          f"small_mAP50={metrics.get('small_mAP50', 0.0):.4f} mAP50_95={metrics['mAP50_95']:.4f}")
+    print(f"[ExpertEnsemble] no_rare mAP40={metrics['mAP40_no_rare']:.4f} mAP50={metrics['mAP50_no_rare']:.4f} "
+          f"mAP50_95={metrics['mAP50_95_no_rare']:.4f} (excluded={metrics['excluded_classes']})")
 
 
 def run_train_ensemble(args) -> None:
@@ -3409,9 +4071,16 @@ def prepare_dataset(args) -> None:
         ids = ids[: args.max_images]
         fused = fused[fused.image_id.astype(str).isin(ids)].copy()
     batch = []
+    bad_images = []
     for idx, image_id in enumerate(ids):
-        src = find_image(args.data_root, image_id)
-        image = read_cxr(src)
+        try:
+            src = find_image(args.data_root, image_id)
+            image = read_cxr(src)
+        except Exception as exc:
+            bad_images.append({"image_id": image_id, "error": str(exc)})
+            if len(bad_images) <= 20:
+                safe_print(f"[Prepare][WARNING] skipped unreadable image {image_id}: {exc}")
+            continue
         prepared, meta = letterbox(image, args.image_size)
         fallback_mask = infer_lung_heart_mask(prepared, args.image_size)
         group = fused[fused.image_id.astype(str) == image_id].copy()
@@ -3434,6 +4103,12 @@ def prepare_dataset(args) -> None:
             print(f"prepared {idx}/{len(ids)} images")
     if batch:
         prepared_rows.extend(write_prepared_batch(batch, bone, segmenter, chexmask_records, image_dir, mask_dir, args, device))
+    if bad_images:
+        bad_path = args.prepared_root / "bad_images.csv"
+        pd.DataFrame(bad_images).to_csv(bad_path, index=False)
+        safe_print(f"[Prepare][WARNING] skipped {len(bad_images)} unreadable images; details saved to {bad_path}")
+    if not prepared_rows:
+        raise RuntimeError("prepare_dataset produced no readable images; check data_root and DICOM files.")
     prepared_df = pd.DataFrame(prepared_rows)
     prepared_df.to_csv(args.prepared_root / "train.csv", index=False)
     splits = stratified_split(prepared_df, args.val_fraction, args.test_fraction, args.seed)
@@ -3448,6 +4123,8 @@ def prepare_dataset(args) -> None:
         "bone_suppression": "ResNet-BS low-frequency residual injection",
         "segmentation": "chexmask_csv_rle" if chexmask_records else segmenter.backend,
         "chexmask_csv": str(args.chexmask_csv) if args.chexmask_csv else "",
+        "skipped_unreadable_images": len(bad_images),
+        "bad_images_csv": str(args.prepared_root / "bad_images.csv") if bad_images else "",
         "split": {"train": len(splits["train"]), "val": len(splits["val"]), "test": len(splits["test"])},
     }
     write_json(args.prepared_root / "prepare_manifest.json", manifest)
@@ -3472,6 +4149,9 @@ def train(args) -> None:
     raw_source_df = raw_df
     if manifest.get("source") and Path(manifest["source"], "train.csv").exists():
         raw_source_df = pd.read_csv(Path(manifest["source"]) / "train.csv")
+    args.rare_eval_exclude_classes = compute_rare_eval_exclude_classes(raw_source_df, args.rare_eval_min_images)
+    print(f"[RareEval] excluding classes from secondary mAP: {sorted(args.rare_eval_exclude_classes)} "
+          f"(threshold={args.rare_eval_min_images} images)")
     if manifest:
         df = raw_df.copy()
     else:
@@ -3505,7 +4185,12 @@ def train(args) -> None:
     if args.channels_last and device.type == "cuda":
         model = model.to(memory_format=torch.channels_last)
     train_loader, val_loader, test_loader = build_loaders(args, splits, df)
+    if args.semi_supervised:
+        unlabeled_count = len(list_unlabeled_images(args.unlabeled_root, args.max_unlabeled_images)) if args.unlabeled_root else 0
+        print(f"[SemiSupervised] requested root={args.unlabeled_root} found_images={unlabeled_count}")
     unlabeled_loader = build_unlabeled_loader(args) if args.semi_supervised else None
+    if args.semi_supervised:
+        print(f"[SemiSupervised] active={unlabeled_loader is not None}")
     unlabeled_iter = iter(unlabeled_loader) if unlabeled_loader is not None else None
     stats = compute_loss_stats(df, splits["train"], device, raw_df=raw_source_df)
     criterion = HybridLoss(args, stats)
@@ -3547,16 +4232,21 @@ def train(args) -> None:
     effective_steps_per_epoch = max(effective_steps_per_epoch, 1)
     global_step = start_epoch * effective_steps_per_epoch
     total_steps = max(args.epochs * effective_steps_per_epoch, 1)
+    train_base_image_size = int(args.image_size)
     mosaic_closed = False
+    effective_no_mosaic_epochs = 0
+    if args.no_mosaic_epochs > 0:
+        effective_no_mosaic_epochs = min(int(args.no_mosaic_epochs), max(int(args.epochs) - 15, 5))
     epochs_without_improvement = 0
     loss_tracker = LossTracker()
+    snapshot_records: List[Tuple[float, Path]] = []
     for epoch in range(start_epoch, args.epochs):
         if epoch == FREEZE_BACKBONE_EPOCHS:
             freeze_backbone(model, False)
             optimizer = build_optimizer(model, args)
             print(f"[BackboneFreeze] rebuilt optimizer at epoch={epoch} with discriminative LR")
-        if not mosaic_closed and args.no_mosaic_epochs > 0 and epoch >= args.epochs - args.no_mosaic_epochs:
-            print(f"[Mosaic] closing mosaic augmentation for the final {args.no_mosaic_epochs} epochs (starting epoch {epoch}) "
+        if not mosaic_closed and effective_no_mosaic_epochs > 0 and epoch >= args.epochs - effective_no_mosaic_epochs:
+            print(f"[Mosaic] closing mosaic augmentation for the final {effective_no_mosaic_epochs} epochs (starting epoch {epoch}) "
                   f"so the head re-learns clean global anatomy before convergence.")
             no_mosaic_args = copy.copy(args)
             no_mosaic_args.mosaic_prob = 0.0
@@ -3576,12 +4266,14 @@ def train(args) -> None:
                 group["lr"] = lr * (0.1 if group.get("name") == "backbone" else 1.0)
             images = images.to(device, non_blocking=True)
             masks = masks.to(device, non_blocking=True)
+            images, masks, targets, batch_image_size = apply_batch_multiscale(images, masks, targets, args, device)
+            args.image_size = batch_image_size
             if args.channels_last and device.type == "cuda":
                 images = images.to(memory_format=torch.channels_last)
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=args.amp and device.type == "cuda"):
                 outputs = model(images, masks)
-                losses = criterion(outputs, targets)
+                losses = criterion(outputs, targets, epoch=epoch)
                 if teacher_model is not None and args.lambda_distill > 0:
                     with torch.no_grad():
                         teacher_outputs = teacher_model(images, masks)
@@ -3600,23 +4292,22 @@ def train(args) -> None:
                     if args.channels_last and device.type == "cuda":
                         weak_images = weak_images.to(memory_format=torch.channels_last)
                         strong_images = strong_images.to(memory_format=torch.channels_last)
+                    if batch_image_size != train_base_image_size:
+                        weak_images = F.interpolate(weak_images, size=(batch_image_size, batch_image_size), mode="bilinear", align_corners=False)
+                        weak_masks = F.interpolate(weak_masks, size=(batch_image_size, batch_image_size), mode="nearest")
+                        strong_images = F.interpolate(strong_images, size=(batch_image_size, batch_image_size), mode="bilinear", align_corners=False)
+                        strong_masks = F.interpolate(strong_masks, size=(batch_image_size, batch_image_size), mode="nearest")
                     with torch.no_grad():
                         teacher_preds = predict_with_tta(ema.module, weak_images, weak_masks, args)
                     pseudo_targets = pseudo_targets_from_predictions(teacher_preds, unlabeled_ids, args)
                     pseudo_count = sum(int(len(target["labels"])) for target in pseudo_targets)
                     if pseudo_count:
                         unsup_outputs = model(strong_images, strong_masks)
-                        unsup_losses = criterion(unsup_outputs, pseudo_targets)
+                        unsup_losses = criterion(unsup_outputs, pseudo_targets, epoch=epoch)
                         unsup_weight = args.lambda_unsup * min(1.0, max(0.0, (epoch + 1 - args.semi_burn_in_epochs) / max(args.semi_ramp_epochs, 1)))
                         losses["loss_unsup"] = unsup_losses["loss"]
                         losses["pseudo_boxes"] = torch.tensor(float(pseudo_count), device=device)
                         losses["loss"] = losses["loss"] + unsup_weight * unsup_losses["loss"]
-            if epoch % LOG_EVERY_N_EPOCHS == 0 and epoch > 0 and (step + 1) >= effective_steps_per_epoch:
-                check_gradient_conflict(
-                    model,
-                    losses.get("_grad_terms", {}),
-                    outputs[0].get("shared_feature") if outputs else None,
-                )
             scaler.scale(losses["loss"]).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
@@ -3637,14 +4328,14 @@ def train(args) -> None:
                 if args.log_loss_components:
                     component_msg = (
                         f" wiou={running['loss_wiou']/denom:.4f}"
-                        f" eiou={running['loss_eiou']/denom:.4f}"
                         f" nwd={running['loss_nwd']/denom:.4f}"
-                        f" box_l1={running['loss_box_l1']/denom:.4f}"
                         f" box_total={running['loss_box_total']/denom:.4f}"
                         f" nf={running['loss_nf']/denom:.4f}"
+                        f" cent_neg={running['loss_cent_neg']/denom:.4f}"
                     )
                 print(f"epoch={epoch} step={step} loss={running['loss']/denom:.4f} cls={running['loss_cls']/denom:.4f} box={running['loss_box']/denom:.4f}{component_msg}{aux_msg}{distill_msg}{unsup_msg}")
             global_step += 1
+            args.image_size = train_base_image_size
         if epoch % LOG_EVERY_N_EPOCHS == 0:
             loss_tracker.report(epoch)
             log_block_gates(model, epoch)
@@ -3653,6 +4344,9 @@ def train(args) -> None:
         if should_eval:
             metrics = evaluate(ema.module, val_loader, args, device, args.map_steps)
             print(f"val epoch={epoch} mAP40={metrics['mAP40']:.4f} mAP50={metrics['mAP50']:.4f} small_mAP50={metrics.get('small_mAP50', 0.0):.4f} mAP50_95={metrics['mAP50_95']:.4f}")
+            print(f"val epoch={epoch} [no_rare] mAP40={metrics['mAP40_no_rare']:.4f} "
+                  f"mAP50={metrics['mAP50_no_rare']:.4f} mAP50_95={metrics['mAP50_95_no_rare']:.4f} "
+                  f"(excluded={metrics['excluded_classes']})")
             write_json(args.output_dir / "val_metrics.json", metrics)
             if args.auto_calibrate and "auto_calibration" in metrics:
                 calibration = metrics["auto_calibration"]
@@ -3673,6 +4367,20 @@ def train(args) -> None:
                     effective_steps_per_epoch = max(effective_steps_per_epoch, 1)
                     print(f"[HardNegative] boosted {len(args.hard_negative_ids)} high-FP ids and classes={args.hard_negative_classes} for next epoch")
             metric_for_best = float(metrics.get("calibrated_mAP50", metrics["mAP50"]))
+            snapshot_dir = args.output_dir / "snapshots"
+            snapshot_path = snapshot_dir / f"epoch_{epoch + 1:03d}_map50_{metric_for_best:.4f}.pt"
+            save_checkpoint(snapshot_path, model, optimizer, scaler, epoch + 1, metric_for_best, args, ema.state_dict(), ema.updates)
+            snapshot_records.append((metric_for_best, snapshot_path))
+            snapshot_records = sorted(snapshot_records, key=lambda item: item[0], reverse=True)
+            for _, stale_path in snapshot_records[SNAPSHOT_TOP_K:]:
+                try:
+                    stale_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            snapshot_records = snapshot_records[:SNAPSHOT_TOP_K]
+            write_json(args.output_dir / "top_snapshots.json", [
+                {"mAP50": score, "path": str(path)} for score, path in snapshot_records
+            ])
             if metric_for_best >= best_map + args.early_stop_min_delta:
                 best_map = metric_for_best
                 save_checkpoint(args.output_dir / "best.pt", model, optimizer, scaler, epoch + 1, best_map, args, ema.state_dict(), ema.updates)
@@ -3700,9 +4408,17 @@ def train(args) -> None:
         val_tta_metrics = evaluate(ema.module, val_loader, args, device, 0)
         write_json(args.output_dir / "val_tta_metrics.json", val_tta_metrics)
         print(f"final val+TTA mAP40={val_tta_metrics['mAP40']:.4f} mAP50={val_tta_metrics['mAP50']:.4f} small_mAP50={val_tta_metrics.get('small_mAP50', 0.0):.4f} mAP50_95={val_tta_metrics['mAP50_95']:.4f}")
+        print(f"final val+TTA [no_rare] mAP40={val_tta_metrics['mAP40_no_rare']:.4f} mAP50={val_tta_metrics['mAP50_no_rare']:.4f} mAP50_95={val_tta_metrics['mAP50_95_no_rare']:.4f} (excluded={val_tta_metrics['excluded_classes']})")
+    if len(snapshot_records) >= 2:
+        snapshot_paths = [path for _, path in snapshot_records]
+        snapshot_metrics = ensemble_evaluate(snapshot_paths, val_loader, args, device, args.map_steps)
+        write_json(args.output_dir / "snapshot_ensemble_val_metrics.json", snapshot_metrics)
+        print(f"snapshot ensemble val mAP40={snapshot_metrics['mAP40']:.4f} mAP50={snapshot_metrics['mAP50']:.4f} small_mAP50={snapshot_metrics.get('small_mAP50', 0.0):.4f} mAP50_95={snapshot_metrics['mAP50_95']:.4f}")
+        print(f"snapshot ensemble val [no_rare] mAP40={snapshot_metrics['mAP40_no_rare']:.4f} mAP50={snapshot_metrics['mAP50_no_rare']:.4f} mAP50_95={snapshot_metrics['mAP50_95_no_rare']:.4f} (excluded={snapshot_metrics['excluded_classes']})")
     test_metrics = evaluate(ema.module, test_loader, args, device, 0 if args.final_full_eval else args.map_steps)
     write_json(args.output_dir / "test_metrics.json", test_metrics)
     print(f"test mAP40={test_metrics['mAP40']:.4f} mAP50={test_metrics['mAP50']:.4f} small_mAP50={test_metrics.get('small_mAP50', 0.0):.4f} mAP50_95={test_metrics['mAP50_95']:.4f}")
+    print(f"test [no_rare] mAP40={test_metrics['mAP40_no_rare']:.4f} mAP50={test_metrics['mAP50_no_rare']:.4f} mAP50_95={test_metrics['mAP50_95_no_rare']:.4f} (excluded={test_metrics['excluded_classes']})")
     if args.visualize:
         visualize_predictions(ema.module, val_loader, args, device, args.output_dir / "visualizations" / "val")
         visualize_predictions(ema.module, test_loader, args, device, args.output_dir / "visualizations" / "test")
@@ -3853,10 +4569,18 @@ def export_yolo_dataset(args) -> Path:
     splits_path = root / "splits.json"
     if not csv_path.exists() or not splits_path.exists():
         raise FileNotFoundError("YOLO/RT-DETR export needs prepared data_root with train.csv and splits.json")
+    prepare_config = read_json(root / "prepare_config.json", {})
+    if int(prepare_config.get("max_images") or 0) > 0:
+        print(f"[WARNING] prepared data_root was built with max_images={prepare_config.get('max_images')}; "
+              "this is a subset/smoke cache and should not be used for full mAP training.")
     df = pd.read_csv(csv_path)
     splits = read_json(splits_path, {})
     out = args.external_dataset_dir
     out.mkdir(parents=True, exist_ok=True)
+    for stale_subdir in ("images", "labels"):
+        stale_path = out / stale_subdir
+        if stale_path.exists():
+            shutil.rmtree(stale_path)
     names = {i: CLASS_NAMES[i] for i in range(NUM_CLASSES)}
     for split, ids in splits.items():
         image_dir = out / "images" / split
@@ -3908,16 +4632,56 @@ def export_yolo_dataset(args) -> Path:
 def train_ultralytics_external(args, family: str) -> None:
     yaml_path = export_yolo_dataset(args)
     from ultralytics import YOLO, RTDETR
+    register_ultralytics_custom_layers()
+    fine_tune_from_old = False
+    def same_checkpoint(left: Path, right: Path) -> bool:
+        try:
+            return left.exists() and right.exists() and left.resolve() == right.resolve()
+        except OSError:
+            return False
+
     if family == "yolov10l":
-        ckpt = resolve_checkpoint_path(Path(args.yolov10l_ckpt) if args.yolov10l_ckpt else DEFAULT_YOLOV10L_CKPT)
+        requested = Path(args.yolov10l_ckpt) if args.yolov10l_ckpt else DEFAULT_YOLOV10L_CKPT
+        if DEFAULT_YOLOV10L_FINETUNED.exists() and requested == DEFAULT_YOLOV10L_CKPT:
+            requested = DEFAULT_YOLOV10L_FINETUNED
+            fine_tune_from_old = True
+        ckpt = resolve_checkpoint_path(requested)
+        fine_tune_from_old = fine_tune_from_old or same_checkpoint(ckpt, DEFAULT_YOLOV10L_FINETUNED)
         model = YOLO(str(ckpt if ckpt.exists() else "yolov10l.pt"))
         name = "yolov10l_vindr"
+    elif family == "yolov10l_p2":
+        ckpt_path = PROJECT_ROOT / "configs" / "yolov10l_p2.yaml"
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"missing P2 expert config: {ckpt_path}")
+        model = YOLO(str(ckpt_path))
+        if args.yolov10l_ckpt:
+            requested = Path(args.yolov10l_ckpt)
+        elif DEFAULT_YOLOV10L_FINETUNED.exists():
+            requested = DEFAULT_YOLOV10L_FINETUNED
+        else:
+            requested = DEFAULT_YOLOV10L_CKPT
+        pretrained = resolve_checkpoint_path(requested)
+        if pretrained.exists():
+            try:
+                model.load(str(pretrained))
+                fine_tune_from_old = same_checkpoint(pretrained, DEFAULT_YOLOV10L_FINETUNED)
+                print(f"[P2Expert] loaded pretrained weights from {pretrained}; "
+                      "P2 head layers are new and will initialize randomly.")
+            except Exception as exc:
+                print(f"[P2Expert] partial pretrained load failed from {pretrained}: {exc}")
+        model.info()
+        name = "yolov10l_p2_small_expert"
     elif family == "yolo11l":
         ckpt = resolve_checkpoint_path(Path(args.yolo11l_ckpt) if args.yolo11l_ckpt else DEFAULT_YOLO11L_CKPT)
         model = YOLO(str(ckpt if ckpt.exists() else "yolo11l.pt"))
         name = "yolo11l_vindr"
     elif family == "rtdetr_l":
-        ckpt = resolve_checkpoint_path(Path(args.rtdetr_l_ckpt) if args.rtdetr_l_ckpt else DEFAULT_RTDETRL_CKPT)
+        requested = Path(args.rtdetr_l_ckpt) if args.rtdetr_l_ckpt else DEFAULT_RTDETRL_CKPT
+        if DEFAULT_RTDETRL_FINETUNED.exists() and requested == DEFAULT_RTDETRL_CKPT:
+            requested = DEFAULT_RTDETRL_FINETUNED
+            fine_tune_from_old = True
+        ckpt = resolve_checkpoint_path(requested)
+        fine_tune_from_old = fine_tune_from_old or same_checkpoint(ckpt, DEFAULT_RTDETRL_FINETUNED)
         model = RTDETR(str(ckpt if ckpt.exists() else "rtdetr-l.pt"))
         name = "rtdetr_l_vindr"
     else:
@@ -3925,26 +4689,85 @@ def train_ultralytics_external(args, family: str) -> None:
     last_checkpoint = args.external_output_dir / name / "weights" / "last.pt"
     if args.auto_resume and last_checkpoint.exists():
         model = RTDETR(str(last_checkpoint)) if family == "rtdetr_l" else YOLO(str(last_checkpoint))
-    result = model.train(
-        data=str(yaml_path),
-        imgsz=args.image_size,
-        epochs=args.external_epochs,
-        batch=args.external_batch_size,
-        workers=args.num_workers,
-        project=str(args.external_output_dir),
-        name=name,
-        optimizer="AdamW",
-        lr0=args.external_lr,
-        weight_decay=args.weight_decay,
-        cos_lr=True,
-        pretrained=True,
-        freeze=args.external_freeze,
-        amp=args.amp,
-        patience=args.external_patience,
-        close_mosaic=args.no_mosaic_epochs,
-        exist_ok=True,
-        resume=bool(args.auto_resume and last_checkpoint.exists()),
-    )
+        fine_tune_from_old = False
+    if family == "rtdetr_l":
+        external_freeze = args.rtdetr_freeze
+        external_lr = args.external_lr * args.rtdetr_lr_multiplier
+        external_epochs = max(args.external_epochs, args.rtdetr_min_epochs)
+    elif family == "yolov10l_p2":
+        external_freeze = 0
+        external_lr = args.external_lr * 1.5
+        external_epochs = max(args.external_epochs, 60)
+    else:
+        external_freeze = args.external_freeze
+        external_lr = args.external_lr
+        external_epochs = args.external_epochs
+    if fine_tune_from_old:
+        external_lr *= 0.3
+        print(f"[ExternalFineTune] initialized {family} from existing VinDr checkpoint; lr0={external_lr:g}")
+    train_kwargs = {
+        "data": str(yaml_path),
+        "imgsz": args.image_size,
+        "epochs": external_epochs,
+        "batch": args.external_batch_size,
+        "workers": args.num_workers,
+        "project": str(args.external_output_dir),
+        "name": name,
+        "optimizer": "AdamW",
+        "lr0": external_lr,
+        "weight_decay": args.weight_decay,
+        "cos_lr": True,
+        "pretrained": True,
+        "freeze": external_freeze,
+        "amp": args.amp,
+        "patience": args.external_patience,
+        "close_mosaic": args.no_mosaic_epochs,
+        "mosaic": 0.3,
+        "erasing": 0.0,
+        "hsv_h": 0.0,
+        "hsv_s": 0.0,
+        "hsv_v": 0.2,
+        "degrees": 0.0,
+        "translate": 0.05,
+        "scale": 0.3,
+        "shear": 0.0,
+        "perspective": 0.0,
+        "flipud": 0.0,
+        "fliplr": 0.5,
+        "mixup": 0.0,
+        "copy_paste": 0.0,
+        "exist_ok": True,
+        "resume": bool(args.auto_resume and last_checkpoint.exists()),
+    }
+    if family == "yolov10l_p2":
+        train_kwargs.update({"box": 9.0, "cls": 0.7, "dfl": 1.5})
+    loss_module = None
+    original_bbox_iou = None
+    if family == "yolov10l_p2":
+        try:
+            import inspect
+            import ultralytics.utils.loss as loss_module
+
+            original_bbox_iou = loss_module.bbox_iou
+            if "EIoU" in inspect.signature(original_bbox_iou).parameters:
+                def patched_bbox_iou(box1, box2, xywh=True, **kwargs):
+                    kwargs["CIoU"] = False
+                    kwargs["EIoU"] = True
+                    return original_bbox_iou(box1, box2, xywh=xywh, **kwargs)
+
+                loss_module.bbox_iou = patched_bbox_iou
+                print("[P2Expert] patched Ultralytics bbox_iou to use EIoU for YOLOv10-P2 training.")
+            else:
+                print("[P2Expert] Ultralytics bbox_iou has no EIoU parameter; keeping default CIoU loss.")
+                loss_module = None
+        except Exception as exc:
+            print(f"[P2Expert] AccurEIOU-style monkeypatch skipped: {exc}")
+            loss_module = None
+    try:
+        result = model.train(**train_kwargs)
+    finally:
+        if loss_module is not None and original_bbox_iou is not None:
+            loss_module.bbox_iou = original_bbox_iou
     print(result)
 
 
@@ -4214,6 +5037,47 @@ def run_train_external(args) -> None:
         train_fasterrcnn_external(args)
 
 
+def run_train_experts(args) -> None:
+    download_external_detector_pretrained(args)
+    original_image_size = args.image_size
+    yolo_best = args.external_output_dir / "yolov10l_vindr" / "weights" / "best.pt"
+    p2_best = args.external_output_dir / "yolov10l_p2_small_expert" / "weights" / "best.pt"
+    rtdetr_best = args.external_output_dir / "rtdetr_l_vindr" / "weights" / "best.pt"
+    try:
+        if args.expert in {"small", "all"}:
+            args.image_size = int(args.small_expert_imgsz or original_image_size)
+            if args.image_size > original_image_size:
+                print(f"[TrainExperts] WARNING: small expert imgsz {args.image_size} > prepared image_size {original_image_size}; "
+                      "this is an upscale of cached images unless data was prepared at that resolution.")
+            if p2_best.exists() and args.reuse_external_finetuned:
+                print(f"[TrainExperts] reuse small expert: {p2_best}")
+            else:
+                train_ultralytics_external(args, "yolov10l_p2")
+            args.image_size = original_image_size
+        if args.expert in {"regional", "all"}:
+            args.image_size = int(args.regional_expert_imgsz or original_image_size)
+            if args.image_size > original_image_size:
+                print(f"[TrainExperts] WARNING: regional expert imgsz {args.image_size} > prepared image_size {original_image_size}; "
+                      "this is an upscale of cached images unless data was prepared at that resolution.")
+            if rtdetr_best.exists() and args.reuse_external_finetuned:
+                print(f"[TrainExperts] reuse regional expert: {rtdetr_best}")
+            else:
+                train_ultralytics_external(args, "rtdetr_l")
+            args.image_size = original_image_size
+        if args.expert in {"large", "all"}:
+            args.image_size = int(args.large_expert_imgsz or original_image_size)
+            if args.image_size > original_image_size:
+                print(f"[TrainExperts] WARNING: large expert imgsz {args.image_size} > prepared image_size {original_image_size}; "
+                      "this is an upscale of cached images unless data was prepared at that resolution.")
+            if yolo_best.exists() and args.reuse_external_finetuned:
+                print(f"[TrainExperts] reuse large expert: {yolo_best}")
+            else:
+                train_ultralytics_external(args, "yolov10l")
+            args.image_size = original_image_size
+    finally:
+        args.image_size = original_image_size
+
+
 def run_ablate_light(args) -> None:
     """Short controlled ablation to pick risky modules before full training."""
     root = args.output_dir / "ablate_light"
@@ -4264,7 +5128,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "runs" / "Hybrid_model_CXR")
     parser.add_argument("--prepared-root", type=Path, default=DEFAULT_PREPARED_ROOT)
-    parser.add_argument("--stage", choices=["train", "prepare", "download-pretrained", "download-external-pretrained", "train-external", "ensemble-eval", "train-ensemble", "ablate-light"], default="train-ensemble")
+    parser.add_argument("--stage", choices=["train", "prepare", "download-pretrained", "download-external-pretrained", "train-external", "train-experts", "ensemble-eval", "ensemble-experts", "train-ensemble", "ablate-light"], default="train")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--require-cuda", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -4279,7 +5143,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-albumentations", dest="albumentations", action="store_false")
     parser.add_argument("--mosaic-prob", type=float, default=0.15, help="Conservative CXR mosaic probability during training; set 0 to disable.")
     parser.add_argument("--no-mosaic-epochs", type=int, default=30, help="Disable mosaic for the final N epochs so the head re-learns clean global CXR anatomy before convergence (0 to keep mosaic for all epochs).")
-    parser.add_argument("--label-mode", choices=["wbf", "bdc_wbf", "repeated"], default="bdc_wbf", help="Training labels: WBF consensus, BDC-inspired reliability WBF, or repeated raw radiologist boxes.")
+    parser.add_argument("--label-mode", choices=["wbf", "bdc_wbf", "repeated", "hybrid"], default="hybrid", help="Training labels: WBF consensus, BDC-inspired reliability WBF, repeated raw radiologist boxes, or hybrid common-WBF/small-repeated labels.")
     parser.add_argument("--wbf-iou", type=float, default=0.50)
     parser.add_argument("--image-size", type=int, default=896)
     parser.add_argument("--epochs", type=int, default=45)
@@ -4320,25 +5184,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--strides", type=int, nargs="+", default=[8, 16, 32])
     parser.add_argument("--lambda-cls", type=float, default=1.3)
     parser.add_argument("--lambda-box", type=float, default=1.5)
-    parser.add_argument("--lambda-eiou", type=float, default=0.30)
     parser.add_argument("--lambda-nwd", type=float, default=0.50)
-    parser.add_argument("--lambda-box-l1", type=float, default=0.05)
     parser.add_argument("--nwd-constant", type=float, default=0.25)
     parser.add_argument("--nwd-small-boost", type=float, default=0.75)
-    parser.add_argument("--box-l1-beta-px", type=float, default=4.0)
     parser.add_argument("--lambda-dfl", type=float, default=0.5)
     parser.add_argument("--lambda-cent", type=float, default=0.5)
+    parser.add_argument("--neg-cent-ratio", type=float, default=3.0, help="Negative:positive sample ratio for hard-negative centerness supervision")
+    parser.add_argument("--lambda-cent-neg", type=float, default=0.3)
     parser.add_argument("--min-quality-target", type=float, default=0.20)
     parser.add_argument("--lambda-nf", type=float, default=0.03)
-    parser.add_argument("--nf-loss-type", type=str, default="lse", choices=["lse", "max"])
-    parser.add_argument("--nf-temperature", type=float, default=0.07)
     parser.add_argument("--nf-tau", type=float, default=0.05)
-    parser.add_argument("--nf-lse-normalize", action="store_true", default=True)
-    parser.add_argument("--no-nf-lse-normalize", dest="nf_lse_normalize", action="store_false")
     parser.add_argument("--log-loss-components", action="store_true", default=True)
     parser.add_argument("--no-log-loss-components", dest="log_loss_components", action="store_false")
     parser.add_argument("--score-thresh", type=float, default=0.008)
     parser.add_argument("--final-score-thresh", type=float, default=0.015)
+    parser.add_argument("--image-gate-power", type=float, default=0.5)
+    parser.add_argument("--no-image-gate", dest="use_image_gate", action="store_false", default=True)
     parser.add_argument("--auto-calibrate", action="store_true", default=True, help="Tune per-class thresholds/temperatures from validation predictions after eval.")
     parser.add_argument("--no-auto-calibrate", dest="auto_calibrate", action="store_false")
     parser.add_argument("--hard-negative-mining", action="store_true", default=True, help="Boost images with high-confidence false positives after validation.")
@@ -4356,6 +5217,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-tta", dest="tta", action="store_false")
     parser.add_argument("--tta-wbf-iou", type=float, default=0.55)
     parser.add_argument("--map-steps", type=int, default=0)
+    parser.add_argument(
+        "--rare-eval-min-images",
+        type=int,
+        default=100,
+        help="Classes with fewer than N images in the full dataset are excluded from the secondary mAP_no_rare metric (still included in the primary full-class mAP).",
+    )
     parser.add_argument("--eval-every", type=int, default=1)
     parser.add_argument("--early-stop-patience", type=int, default=6, help="Stop training after this many eval rounds (each --eval-every epochs) without mAP50 improvement. 0 disables early stopping.")
     parser.add_argument("--early-stop-min-delta", type=float, default=0.001, help="Minimum mAP50 increase over the current best to count as an improvement for early stopping / best.pt updates.")
@@ -4395,9 +5262,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ensemble-seeds", type=int, nargs="+", default=[42, 43, 44], help="Seeds used by --stage train-ensemble to train independent members before WBF ensemble evaluation.")
     parser.add_argument("--ensemble-root", type=Path, default=PROJECT_ROOT / "runs" / "Hybrid_model_CXR_ensemble", help="Root output directory for --stage train-ensemble members and ensemble metrics.")
     parser.add_argument("--external-model", choices=["yolov10l", "yolo11l", "rtdetr_l", "deformable_detr", "fasterrcnn_fpn", "all"], default="all")
+    parser.add_argument("--expert", choices=["small", "regional", "large", "all"], default="all")
     parser.add_argument("--external-pretrain-dir", type=Path, default=DEFAULT_EXTERNAL_PRETRAIN_DIR)
     parser.add_argument("--external-dataset-dir", type=Path, default=PROJECT_ROOT / "runs" / "external_vindr_yolo_dataset")
     parser.add_argument("--external-output-dir", type=Path, default=DEFAULT_EXTERNAL_OUTPUT_DIR)
+    parser.add_argument("--raw-data-root", type=Path, default=PROJECT_ROOT / "data", help="Original image root used by SAHI; DICOM files are decoded/windowed before slicing.")
     parser.add_argument("--external-epochs", type=int, default=40)
     parser.add_argument("--external-batch-size", type=int, default=8)
     parser.add_argument("--external-batch-size-768", type=int, default=6)
@@ -4406,6 +5275,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--external-freeze", type=int, default=10, help="Ultralytics freeze depth: freeze early layers, leave later backbone/neck/head trainable.")
     parser.add_argument("--external-patience", type=int, default=8)
     parser.add_argument("--external-score-thresh", type=float, default=0.001)
+    parser.add_argument("--rtdetr-freeze", type=int, default=0)
+    parser.add_argument("--rtdetr-lr-multiplier", type=float, default=2.0)
+    parser.add_argument("--rtdetr-min-epochs", type=int, default=60)
+    parser.add_argument("--small-expert-imgsz", type=int, default=0, help="0 = use args.image_size default.")
+    parser.add_argument("--regional-expert-imgsz", type=int, default=0)
+    parser.add_argument("--large-expert-imgsz", type=int, default=0)
+    parser.add_argument("--use-sahi", action="store_true", default=False, help="Apply slicing aided inference only to the small YOLO expert during --stage ensemble-experts.")
+    parser.add_argument("--sahi-slice-size", type=int, default=1024)
+    parser.add_argument("--sahi-overlap", type=float, default=0.25)
+    parser.add_argument("--sahi-fuse-iou", type=float, default=0.35)
+    parser.add_argument("--expert-ap-keep-ratio", type=float, default=0.98, help="During expert ensemble, keep only experts within this AP50 ratio of the best expert for each class.")
+    parser.add_argument("--expert-ap-keep-delta", type=float, default=0.01, help="During expert ensemble, also keep experts within this absolute AP50 gap of the best expert for each class.")
+    parser.add_argument("--expert-ap-min", type=float, default=0.001, help="Minimum per-class AP50 required for a non-winning expert to vote in expert ensemble.")
     parser.add_argument("--include-external-ensemble", action="store_true", default=True, help="Default strongest mode: fine-tune YOLOv10-L, RT-DETR-L, Deformable DETR and WBF them with Hybrid checkpoints.")
     parser.add_argument("--no-external-ensemble", dest="include_external_ensemble", action="store_false")
     parser.add_argument("--reuse-external-finetuned", action="store_true", default=True, help="Reuse existing fine-tuned external detector checkpoints instead of retraining them during --stage train-ensemble.")
@@ -4439,7 +5321,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ablate-max-images", type=int, default=2500)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
-    if args.stage in {"train", "prepare", "ensemble-eval", "train-ensemble", "train-external", "ablate-light"}:
+    if args.stage in {"train", "prepare", "ensemble-eval", "ensemble-experts", "train-ensemble", "train-external", "train-experts", "ablate-light"}:
         if not args.data_root.exists():
             raise FileNotFoundError(f"data root not found: {args.data_root}")
         if not (args.data_root / "train.csv").exists():
@@ -4459,6 +5341,9 @@ def parse_args() -> argparse.Namespace:
             args.ensemble_seeds = args.ensemble_seeds[:1]
             args.include_external_ensemble = False
             args.ensemble_image_sizes = [256]
+        if args.stage == "train-experts":
+            args.external_epochs = 1
+            args.external_batch_size = 2
         if args.stage == "ablate-light":
             args.max_images = args.max_images or 12
         args.epochs = 1
@@ -4470,8 +5355,9 @@ def parse_args() -> argparse.Namespace:
         args.map_steps = 1
         args.num_workers = 0
         args.output_dir = args.output_dir / "smoke"
-    args.per_class_thresholds = {}
+    args.per_class_thresholds = {str(cls): float(value) for cls, value in DEFAULT_SCORE_THRESH_BY_CLASS.items()}
     args.per_class_temperatures = {}
+    args.tta_wbf_iou = {str(c): NMS_IOU_BY_CLASS.get(c, 0.55) for c in range(NUM_CLASSES)}
     args.hard_negative_ids = []
     args.hard_negative_classes = []
     return args
@@ -4487,8 +5373,12 @@ def main() -> None:
         prepare_dataset(args)
     elif args.stage == "train-external":
         run_train_external(args)
+    elif args.stage == "train-experts":
+        run_train_experts(args)
     elif args.stage == "ensemble-eval":
         run_ensemble_eval(args)
+    elif args.stage == "ensemble-experts":
+        run_ensemble_experts(args)
     elif args.stage == "train-ensemble":
         run_train_ensemble(args)
     elif args.stage == "ablate-light":
